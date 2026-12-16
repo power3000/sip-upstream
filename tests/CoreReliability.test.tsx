@@ -623,8 +623,8 @@ test("双语对照统一文档：原文与中文译文合并到单一 TextViewDo
     accentColor: "#B44508",
     inkColor: "#14161A",
   });
-  // All 4 blocks (2 original + 2 Chinese translations) live inside ONE TextViewDocument for cross-paragraph selection
-  expect(doc.blocks.length).toBe(4);
+  // Both bilingual pairs (original + break + Chinese) live inside ONE TextViewDocument for tight pairing & cross-paragraph selection
+  expect(doc.blocks.length).toBe(2);
   const json = JSON.stringify(doc);
   expect(json).toContain("Protect your mornings");
   expect(json).toContain("守护好你的清晨、睡眠、婚姻与诺言。");
@@ -649,7 +649,7 @@ test("双语对照统一文档：原文与中文译文合并到单一 TextViewDo
     positionOrder: 1,
   };
   const decorated = applyHighlightsToDocument(doc, [hlZh], "light");
-  expect(JSON.stringify(decorated.blocks[1])).toContain('"type":"highlight"');
+  expect(JSON.stringify(decorated.blocks[0])).toContain('"type":"highlight"');
 
   // Paper style uses borderless blockquote wrapper for Chinese blocks
   const paperDoc = buildUnifiedBilingualDocument(items, {

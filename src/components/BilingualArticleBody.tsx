@@ -50,6 +50,21 @@ export interface PreparedBilingualItem {
   preparedDoc: TextViewDocument;
 }
 
+function buildChineseInlines(
+  zh: string,
+  opts: {
+    primaryZh: boolean;
+    inkColor: string;
+  }
+): TextViewInline[] {
+  const inner: TextViewInline[] = opts.primaryZh
+    ? [{ type: "text", text: zh }]
+    : [{ type: "small", content: [{ type: "text", text: zh }] }];
+  return opts.primaryZh
+    ? inner
+    : [{ type: "textStyle", color: opts.inkColor, content: inner }];
+}
+
 function buildChineseAstBlock(
   zh: string,
   opts: {
@@ -58,17 +73,44 @@ function buildChineseAstBlock(
     inkColor: string;
   }
 ): TextViewBlock {
-  const inner: TextViewInline[] = opts.primaryZh
-    ? [{ type: "text", text: zh }]
-    : [{ type: "small", content: [{ type: "text", text: zh }] }];
-  const styled: TextViewInline[] = opts.primaryZh
-    ? inner
-    : [{ type: "textStyle", color: opts.inkColor, content: inner }];
-  const para: TextViewBlock = { type: "paragraph", content: styled };
+  const para: TextViewBlock = {
+    type: "paragraph",
+    content: buildChineseInlines(zh, opts),
+  };
   if (opts.style === "paper") {
     return { type: "blockquote", children: [para] };
   }
   return para;
+}
+
+function mergeBilingualBlock(
+  orig: TextViewBlock,
+  zhInlines: TextViewInline[],
+  isZhFirst: boolean
+): TextViewBlock | null {
+  if (orig.type === "paragraph") {
+    return {
+      ...orig,
+      content: isZhFirst
+        ? [...zhInlines, { type: "break" }, ...orig.content]
+        : [...orig.content, { type: "break" }, ...zhInlines],
+    };
+  }
+  if (orig.type === "heading") {
+    return {
+      ...orig,
+      content: isZhFirst
+        ? [...zhInlines, { type: "break" }, ...orig.content]
+        : [...orig.content, { type: "break" }, ...zhInlines],
+    };
+  }
+  if (orig.type === "blockquote" && orig.children.length === 1) {
+    const inner = mergeBilingualBlock(orig.children[0], zhInlines, isZhFirst);
+    if (inner) {
+      return { ...orig, children: [inner] };
+    }
+  }
+  return null;
 }
 
 function muteOriginalBlocks(blocks: TextViewBlock[], mutedColor: string): TextViewBlock[] {
@@ -125,6 +167,27 @@ export function buildUnifiedBilingualDocument(
     const origBlocks = quietOrig
       ? muteOriginalBlocks(item.preparedDoc.blocks, opts.mutedColor)
       : item.preparedDoc.blocks;
+    const zhInlines = showZh
+      ? buildChineseInlines(zh, {
+          primaryZh,
+          inkColor: zhInk,
+        })
+      : null;
+
+    if (
+      zhInlines &&
+      showOrig &&
+      opts.mode === "bilingual" &&
+      opts.style !== "paper" &&
+      origBlocks.length === 1
+    ) {
+      const merged = mergeBilingualBlock(origBlocks[0], zhInlines, isZhFirst);
+      if (merged) {
+        blocks.push(merged);
+        continue;
+      }
+    }
+
     const zhBlock = showZh
       ? buildChineseAstBlock(zh, {
           primaryZh,
@@ -187,8 +250,8 @@ export function BilingualArticleBody(props: BilingualArticleBodyProps) {
   const mergedTextStyles = computed<TextViewProps["styles"]>(() => {
     const base = props.textStyles() ?? {};
     const baseSize = props.fontSize();
-    const zhFs = Math.max(13, Math.round(baseSize * 0.94));
-    const zhLh = Math.round(zhFs * Math.min(1.88, Math.max(1.55, props.lineHeight() - 0.1)));
+    const zhFs = Math.max(13, Math.round(baseSize * 0.92));
+    const zhLh = Math.round(zhFs * Math.min(1.75, Math.max(1.48, props.lineHeight() - 0.18)));
     return {
       ...base,
       small: {
