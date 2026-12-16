@@ -280,6 +280,57 @@ export function SettingsAppearanceSection() {
             }
           />
         </View>
+
+        {/* Live Stream List Preview */}
+        <View
+          testID="settings-stream-list-preview"
+          class="rounded-xl border border-border bg-sidebar/70 overflow-hidden"
+        >
+          <View class="px-3.5 py-2 border-b border-border/60">
+            <Text class="text-[11px] font-medium text-muted-foreground">信息流列表示样</Text>
+          </View>
+          {[
+            {
+              source: "Simon Willison's Weblog",
+              time: "1 小时前",
+              title: "How sandboxes unlock faster AI agent workflows",
+              summary: "A closer look at lightweight isolation, instant startup, and safe code execution.",
+            },
+            {
+              source: "少数派",
+              time: "3 小时前",
+              title: "把阅读器打磨得顺手：排版、对比度与信息密度",
+              summary: "好的列表应当在扫读效率与呼吸感之间找到恰当的平衡。",
+            },
+          ].map((item, idx) => (
+            <View
+              class={
+                (idx > 0 ? "border-t border-border/60 " : "") +
+                (s().listDensity === "compact"
+                  ? "flex-row items-start justify-between gap-3 px-3.5 py-2"
+                  : "flex-row items-start justify-between gap-3 px-3.5 py-3.5")
+              }
+            >
+              <View class="flex-1 min-w-0 gap-1">
+                <Text class="text-[11px] text-muted-foreground">{`${item.source} · ${item.time}`}</Text>
+                <Text class="text-[13px] font-semibold text-foreground line-clamp-1">
+                  {item.title}
+                </Text>
+                <If when={s().showSummary}>
+                  <Text class="text-[12px] text-muted-foreground line-clamp-2">{item.summary}</Text>
+                </If>
+              </View>
+              <If when={s().showThumbnails}>
+                <View
+                  class="rounded-lg border border-border/70 bg-muted items-center justify-center"
+                  style={{ width: 52, height: 52, flexShrink: 0 }}
+                >
+                  <Text class="text-[10px] text-muted-foreground">图</Text>
+                </View>
+              </If>
+            </View>
+          ))}
+        </View>
       </View>
     </View>
   );

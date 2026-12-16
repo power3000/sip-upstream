@@ -20,6 +20,11 @@ import {
   FontChipStrip,
 } from "./FontPicker";
 import { SIP_ACCENT } from "../utils/tokens";
+import {
+  resolveEnglishFontFamily,
+  resolveEnglishFontSize,
+  resolveFontFamily,
+} from "../utils/fonts";
 import { ArtRatio, ArtToggle } from "./ArtControls";
 import {
   Check,
@@ -56,6 +61,7 @@ export function SettingsReadingSection() {
   );
   const savingExport = signal(false);
   const savedExport = signal(false);
+  const blurPreviewRevealed = signal(false);
   let hydratedReading = Boolean(unifiedSettings());
 
   effect(() => {
@@ -264,6 +270,43 @@ export function SettingsReadingSection() {
             </View>
           </View>
         </View>
+
+        {/* Live Typography Preview */}
+        <View
+          testID="settings-typography-preview"
+          class="rounded-xl border border-border bg-sidebar/70 p-4 gap-2"
+        >
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <Text class="text-[11px] font-medium text-muted-foreground">实时排版示样</Text>
+            <Text class="text-[11px] font-mono text-muted-foreground">
+              {`中文 ${s().fontSize}px · 英文 ${resolveEnglishFontSize(s().fontSize, s().englishFontSizeOffset)}px`}
+            </Text>
+          </View>
+          <View class="gap-1">
+            <Text
+              style={{
+                fontFamily: resolveEnglishFontFamily(s().englishFontFamily, s().fontFamily),
+                fontSize: resolveEnglishFontSize(s().fontSize, s().englishFontSizeOffset),
+                lineHeight: Math.round(
+                  resolveEnglishFontSize(s().fontSize, s().englishFontSizeOffset) * 1.6,
+                ),
+              }}
+              class="text-foreground"
+            >
+              Read slowly, think deeply — every great idea begins with a quiet sentence.
+            </Text>
+            <Text
+              style={{
+                fontFamily: resolveFontFamily(s().fontFamily),
+                fontSize: s().fontSize,
+                lineHeight: Math.round(s().fontSize * 1.65),
+              }}
+              class="text-foreground"
+            >
+              慢慢读，深度思考——每一个好想法，都始于一句安静的话。
+            </Text>
+          </View>
+        </View>
       </View>
 
       {/* Bilingual & Selection Translation Defaults Card */}
@@ -407,6 +450,88 @@ export function SettingsReadingSection() {
             </Each>
           </View>
         </View>
+
+        {/* Live Bilingual Style & Order Preview */}
+        {(() => {
+          const mode = () => s().bilingualDefaultMode ?? (s().autoBilingual ? "bilingual" : "orig");
+          const order = () => s().bilingualOrder ?? "orig-first";
+          const bStyle = () => s().bilingualStyle ?? "subtle";
+          const zhPrimary = () => mode() === "zh" || (mode() === "bilingual" && order() === "zh-first");
+          const showOrig = () => mode() !== "zh";
+          const showZh = () => mode() !== "orig";
+          const renderOrig = () => (
+            <Text
+              style={{
+                fontFamily: resolveEnglishFontFamily(s().englishFontFamily, s().fontFamily),
+                fontSize: resolveEnglishFontSize(s().fontSize, s().englishFontSizeOffset, 12, 18),
+                lineHeight: 24,
+                opacity: mode() === "bilingual" && order() === "zh-first" ? 0.72 : 1,
+              }}
+              class="text-foreground"
+            >
+              Good tools disappear into the background so your attention stays on the ideas.
+            </Text>
+          );
+          const renderZh = () => {
+            if (mode() === "bilingual" && bStyle() === "blur" && !blurPreviewRevealed()) {
+              return (
+                <View
+                  onPress={() => blurPreviewRevealed.set(true)}
+                  role="button"
+                  style={{ cursor: "pointer", alignSelf: "flex-start" }}
+                  class="rounded-lg bg-secondary hover:bg-accent px-3 py-1 active:opacity-75"
+                >
+                  <Text class="text-[12px] text-muted-foreground">点击显现中文对照（示样可点）</Text>
+                </View>
+              );
+            }
+            const zhFs = Math.max(13, Math.round(Math.min(18, s().fontSize) * (zhPrimary() ? 1 : 0.92)));
+            const zhNode = (
+              <Text
+                onPress={bStyle() === "blur" ? () => blurPreviewRevealed.set(false) : undefined}
+                style={{
+                  fontFamily: resolveFontFamily(s().fontFamily),
+                  fontSize: zhFs,
+                  lineHeight: Math.round(zhFs * 1.55),
+                }}
+                class={
+                  zhPrimary()
+                    ? "text-foreground"
+                    : bStyle() === "tint"
+                      ? SIP_ACCENT.text
+                      : "text-muted-foreground"
+                }
+              >
+                好的工具会隐入背景之中，让你的注意力始终停留在思想本身。
+              </Text>
+            );
+            if (mode() === "bilingual" && bStyle() === "paper") {
+              return (
+                <View class="rounded-lg border border-border/70 bg-background/80 px-3 py-2">
+                  {zhNode}
+                </View>
+              );
+            }
+            return zhNode;
+          };
+          return (
+            <View
+              testID="settings-bilingual-preview"
+              class="rounded-xl border border-border bg-sidebar/70 p-4 gap-1.5"
+            >
+              <Text class="text-[11px] font-medium text-muted-foreground">双语对照实时示样</Text>
+              <View class="gap-1">
+                <If when={showZh() && order() === "zh-first" && mode() === "bilingual"}>
+                  {renderZh()}
+                </If>
+                <If when={showOrig()}>{renderOrig()}</If>
+                <If when={showZh() && (order() !== "zh-first" || mode() !== "bilingual")}>
+                  {renderZh()}
+                </If>
+              </View>
+            </View>
+          );
+        })()}
 
         <View class="pt-3 border-t border-border gap-2">
           <Text class="text-[13px] font-semibold text-foreground">视频字幕颜色与样式</Text>
