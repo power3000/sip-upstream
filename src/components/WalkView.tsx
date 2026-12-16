@@ -18,7 +18,12 @@ import {
 import { walk, kinds, type Filter, type Encounter } from "../store/walk";
 import { createWalkTranslation, walkLanguages } from "../store/walkTranslation";
 import { formatDuration } from "../utils/format";
-import { SIP_LAYOUT } from "../utils/tokens";
+import {
+  resolveEnglishFontFamily,
+  resolveEnglishFontSize,
+  resolveFontFamily,
+} from "../utils/fonts";
+import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
 import { ArrowLeft, Ico, PanelLeftClose, PanelLeftOpen, Shuffle } from "./Icons";
 import { SipButton } from "./SipButton";
 import { SipEmptyState } from "./SipEmptyState";
@@ -157,7 +162,19 @@ function Content(p: { entry: Encounter }) {
   }
   const article = e.kind === "article";
   const tr = createWalkTranslation(e);
-  const origFirst = () => (sipSettings().bilingualOrder ?? "orig-first") === "orig-first";
+  const s = () => sipSettings();
+  const origFirst = () => (s().bilingualOrder ?? "orig-first") === "orig-first";
+  const bStyle = () => s().bilingualStyle ?? "subtle";
+  const zhFont = () => resolveFontFamily(s().fontFamily);
+  const enFont = () => resolveEnglishFontFamily(s().englishFontFamily, s().fontFamily);
+  const baseFs = () => s().fontSize || 17;
+  const enFs = () => resolveEnglishFontSize(baseFs(), s().englishFontSizeOffset);
+  const zhSubFs = () => Math.max(13, Math.round(baseFs() * 0.92));
+  const blurRevealed = signal(false);
+  const zhSecondaryCls = () =>
+    bStyle() === "tint"
+      ? SIP_ACCENT.text
+      : "text-[#79736C] dark:text-[#BBB6AD]";
   const duration = article ? "" : formatDuration(e.episode.duration);
   return (
     <View class="gap-4">
@@ -172,21 +189,80 @@ function Content(p: { entry: Encounter }) {
           </View>
         </If>
       </View>
-      <View class="gap-1.5">
-        <Text class={heading}>{origFirst() && tr.titleOriginal() ? tr.titleOriginal() : tr.title()}</Text>
+      <View class="gap-1">
+        <Text
+          class={heading}
+          style={{
+            fontFamily: origFirst() && tr.titleOriginal() ? enFont() : zhFont(),
+          }}
+        >
+          {origFirst() && tr.titleOriginal() ? tr.titleOriginal() : tr.title()}
+        </Text>
         <If when={!!tr.titleOriginal()}>
-          <Text class="text-[16px] font-medium leading-[24px] text-[#79736C] dark:text-[#BBB6AD]">
+          <Text
+            style={{
+              fontFamily: origFirst() ? zhFont() : enFont(),
+            }}
+            class={
+              origFirst()
+                ? `text-[15.5px] font-medium leading-[23px] ${zhSecondaryCls()}`
+                : "text-[15.5px] font-medium leading-[23px] text-[#79736C] dark:text-[#BBB6AD]"
+            }
+          >
             {origFirst() ? tr.title() : tr.titleOriginal()}
           </Text>
         </If>
       </View>
       <If when={!!tr.summary()}>
-        <View class="gap-2">
-          <Text class={body}>{origFirst() && tr.summaryOriginal() ? tr.summaryOriginal() : tr.summary()}</Text>
+        <View class="gap-1">
+          <Text
+            class={body}
+            style={{
+              fontFamily: origFirst() && tr.summaryOriginal() ? enFont() : zhFont(),
+              fontSize: origFirst() && tr.summaryOriginal() ? enFs() : baseFs(),
+              lineHeight: Math.round((origFirst() && tr.summaryOriginal() ? enFs() : baseFs()) * 1.65),
+            }}
+          >
+            {origFirst() && tr.summaryOriginal() ? tr.summaryOriginal() : tr.summary()}
+          </Text>
           <If when={!!tr.summaryOriginal()}>
-            <Text class="text-[15px] leading-[24px] text-[#79736C] dark:text-[#BBB6AD]">
-              {origFirst() ? tr.summary() : tr.summaryOriginal()}
-            </Text>
+            {(() => {
+              if (origFirst() && bStyle() === "blur" && !blurRevealed()) {
+                return (
+                  <View
+                    onPress={() => blurRevealed.set(true)}
+                    role="button"
+                    style={{ cursor: "pointer", alignSelf: "flex-start" }}
+                    class="rounded-lg bg-secondary hover:bg-accent px-3 py-1.5 active:opacity-75 mt-0.5"
+                  >
+                    <Text class="text-[12px] text-muted-foreground">点击显现中文对照</Text>
+                  </View>
+                );
+              }
+              const subNode = (
+                <Text
+                  onPress={origFirst() && bStyle() === "blur" ? () => blurRevealed.set(false) : undefined}
+                  style={{
+                    fontFamily: origFirst() ? zhFont() : enFont(),
+                    fontSize: origFirst() ? zhSubFs() : Math.max(13, Math.round(enFs() * 0.92)),
+                    lineHeight: Math.round(
+                      (origFirst() ? zhSubFs() : Math.max(13, Math.round(enFs() * 0.92))) * 1.58,
+                    ),
+                  }}
+                  class={origFirst() ? zhSecondaryCls() : "text-[#79736C] dark:text-[#BBB6AD]"}
+                >
+                  {origFirst() ? tr.summary() : tr.summaryOriginal()}
+                </Text>
+              );
+              if (origFirst() && bStyle() === "paper") {
+                return (
+                  <View class="rounded-lg border border-border/70 bg-card/80 px-3 py-2 mt-0.5">
+                    {subNode}
+                  </View>
+                );
+              }
+              return subNode;
+            })()}
           </If>
         </View>
       </If>
