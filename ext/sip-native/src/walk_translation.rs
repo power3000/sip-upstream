@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SubCast 的 SQLite 译文缓存、Google 短文本翻译和指定的翻译模型。
- * [OUTPUT]: translate 按需返回漫步标题和摘要的中文译文；translate_lines_batch 与 translate_paragraphs 提供 AI 优先+Google 兜底的批量翻译（适配本机 CLI Agent 冷启动与推理超时预算），允许单项成功。
+ * [OUTPUT]: translate 按需返回漫步标题和摘要的中文译文；translate_lines_batch、translate_paragraphs 与 translate_titles_with_llm 提供 AI 优先+Google 兜底的批量翻译（适配本机 CLI Agent 冷启动与推理超时预算），允许单项成功。
  * [POS]: 只接收当前条目的预览。与信息流共用标题缓存，不启动字幕或全文任务。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -25,9 +25,13 @@ fn cache_key(text: &str) -> String {
     short_hash(&format!("zh-CN|{text}"), 24)
 }
 
-fn ai_cache_key(text: &str) -> String {
-    // 独立的 AI 语境高质量译文缓存键，避免被旧版 Google 机翻覆盖。
-    short_hash(&format!("bilingual-ai-v2|zh-CN|{text}"), 24)
+fn ai_cache_key(text: &str, precision: bool) -> String {
+    // 独立的 AI 语境高质量译文缓存键，精翻模式与标准模式分桶缓存，避免互污染。
+    if precision {
+        short_hash(&format!("bilingual-ai-v3-precision|zh-CN|{text}"), 24)
+    } else {
+        short_hash(&format!("bilingual-ai-v2|zh-CN|{text}"), 24)
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -268,6 +272,7 @@ async fn translate_paragraphs_with_llm(
     title: &str,
     author: &str,
     lines: &[String],
+    precision: bool,
 ) -> Option<Vec<String>> {
     if lines.is_empty() {
         return Some(Vec::new());
@@ -279,10 +284,18 @@ async fn translate_paragraphs_with_llm(
         (true, false) => format!("上下文参考：标题「{title}」\n"),
         (true, true) => String::new(),
     };
-    let system_prompt = "你是面向中文知识工作者的双语出版编辑，请结合文章或推文上下文，将输入数组中的每一项外文自然、准确、信达雅地翻译成简体中文：\n\
+    let system_prompt = if precision {
+        "你是秉持「翻译即改写」理念的资深中文出版主译，将输入数组中的每一项外文重铸为地道、利落、无翻译腔的简体中文：\n\
+        1. 意合优先：彻底摆脱英语被动语态、冗长定语和抽象名词堆砌，按母语中文的逻辑和语序重构句式；\n\
+        2. 术语精准：技术/学术术语用行业通行译法；无公认译法的专有名词、产品名、代码、URL、@handle 保留原文不加注释；\n\
+        3. 静默校对：在内部完成「理解→初译→去翻译腔与漏译校对」，严禁输出任何思考过程或解释；\n\
+        4. 严格保持输入数组 1:1 逐项对应，不得合并或拆分，仅返回合法 JSON 对象：{\"translations\": [\"中文1\", \"中文2\", ...]}。"
+    } else {
+        "你是面向中文知识工作者的双语出版编辑，请结合文章或推文上下文，将输入数组中的每一项外文自然、准确、信达雅地翻译成简体中文：\n\
         1. 拒绝机械逐字直译，保持术语、人名、产品名与代码标识准确，URL、@handle 与符号保留原样；\n\
         2. 严格保持输入数组的逐项 1:1 对应关系，不得合并或拆分数目；\n\
-        3. 仅返回合法 JSON 对象：{\"translations\": [\"中文1\", \"中文2\", ...]}，数组长度必须与输入完全一致。";
+        3. 仅返回合法 JSON 对象：{\"translations\": [\"中文1\", \"中文2\", ...]}，数组长度必须与输入完全一致。"
+    };
     let numbered: Vec<Value> = lines
         .iter()
         .enumerate()
@@ -353,6 +366,90 @@ async fn translate_paragraphs_with_llm(
     )
 }
 
+/// 批量翻译播客/视频/文章列表标题：保留品牌与人名专有名词、规范中英文及竖线空格，严格 1:1 对齐。
+pub(crate) async fn translate_titles_with_llm(
+    ctx: &CoreCtx,
+    provider: &settings::ResolvedProvider,
+    titles: &[String],
+) -> Option<Vec<String>> {
+    if titles.is_empty() {
+        return Some(Vec::new());
+    }
+    let req_id = format!("titles-{}", short_hash(&titles.join("|"), 12));
+    let system_prompt = "你是资深科技与人文媒体双语编辑，请将输入数组中的每一条外文播客/视频/文章标题翻译为自然、准确、简洁的简体中文标题：\n\
+        1. 保留行业公认或无通译的公司名、产品名、播客名、人名及缩写（如 a16z、Databricks、Prime Intellect、Amca、Tacit Labs 等），不要生硬音译或字面直译；\n\
+        2. 保留并规范分隔符排版（如 ` | ` 两侧留空格），不要加引号、书名号或多余解释；\n\
+        3. 严格保持输入数组的逐项 1:1 对应关系，不得合并、拆分或遗漏；\n\
+        4. 仅返回合法 JSON 对象：{\"translations\": [\"中文标题1\", \"中文标题2\", ...]}，数组长度必须与输入完全一致。";
+    let numbered: Vec<Value> = titles
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({ "i": i, "text": s }))
+        .collect();
+    let user_prompt = format!(
+        "请逐项翻译以下 {} 条列表标题，严格输出 {{\"translations\": [...]}}：\n{}",
+        titles.len(),
+        serde_json::to_string_pretty(&numbered).unwrap_or_default()
+    );
+    let raw = ops::llm_chat(
+        ctx,
+        &req_id,
+        &provider.provider,
+        system_prompt,
+        &[llm::Message {
+            role: "user".into(),
+            content: user_prompt,
+        }],
+        Some(4096),
+        Some(provider.provider.protocol == "openai" || provider.provider.protocol == "cli"),
+        Some(true),
+        &NoopSink,
+    )
+    .await
+    .ok();
+
+    if let Some(ans) = raw.as_deref() {
+        if let Some(parsed) = parse_llm_translation_array(ans, titles.len()) {
+            return Some(parsed);
+        }
+    }
+
+    let segments: Vec<_> = titles
+        .iter()
+        .map(|text| Segment {
+            text: text.clone(),
+            start: 0.,
+            end: 0.,
+            words: None,
+            speaker: None,
+        })
+        .collect();
+    let batch = ai::Batch {
+        ids: (0..titles.len()).collect(),
+    };
+    let mut translated = ai::translate_batch(
+        ctx,
+        provider,
+        &segments,
+        &batch,
+        "",
+        "",
+        None,
+        "zh-CN",
+        false,
+        &NoopSink,
+    )
+    .await
+    .ok()?;
+    Some(
+        batch
+            .ids
+            .iter()
+            .map(|id| translated.remove(id).unwrap_or_default())
+            .collect(),
+    )
+}
+
 /// Shared AI-first + Google Translate fallback batch translator (with `bilingual-ai-v2` cache).
 pub(crate) async fn translate_lines_batch(
     state: &SipState,
@@ -382,6 +479,7 @@ pub(crate) async fn translate_lines_batch(
         &[Google]
     };
     let prefer_ai = ai_provider.is_some();
+    let precision = state.rss_read().get_sip_settings().bilingual_translate_style == "precision";
 
     let mut results: Vec<Option<String>> = vec![None; raw_list.len()];
     let mut pending: Vec<(usize, String)> = Vec::new();
@@ -396,12 +494,12 @@ pub(crate) async fn translate_lines_batch(
             }
             if !force {
                 let hit = if prefer_ai {
-                    db::tr_get(&conn, &ai_cache_key(trimmed))
+                    db::tr_get(&conn, &ai_cache_key(trimmed, precision))
                         .ok()
                         .flatten()
                         .filter(|s| usable(s, trimmed))
                 } else {
-                    db::tr_get(&conn, &ai_cache_key(trimmed))
+                    db::tr_get(&conn, &ai_cache_key(trimmed, precision))
                         .ok()
                         .flatten()
                         .or_else(|| db::tr_get(&conn, &cache_key(trimmed)).ok().flatten())
@@ -436,7 +534,7 @@ pub(crate) async fn translate_lines_batch(
                 let result = timeout(Duration::from_secs(limit), async {
                     if engine == Model {
                         if let Some(ref prov) = ai_provider {
-                            translate_paragraphs_with_llm(ctx, prov, title, author, &lines).await
+                            translate_paragraphs_with_llm(ctx, prov, title, author, &lines, precision).await
                         } else {
                             None
                         }
@@ -454,7 +552,7 @@ pub(crate) async fn translate_lines_batch(
                     let clean_zh = zh.trim();
                     if usable(clean_zh, original) {
                         let key = if engine == Model {
-                            ai_cache_key(original)
+                            ai_cache_key(original, precision)
                         } else {
                             cache_key(original)
                         };
@@ -521,7 +619,8 @@ mod tests {
         assert!(!usable("Inside Canva", "Inside Canva"));
         assert!(!usable("other English", "Inside Canva"));
         assert_ne!(cache_key("First summary"), cache_key("Revised summary"));
-        assert_ne!(ai_cache_key("Inside Canva"), cache_key("Inside Canva"));
+        assert_ne!(ai_cache_key("Inside Canva", false), cache_key("Inside Canva"));
+        assert_ne!(ai_cache_key("Inside Canva", true), ai_cache_key("Inside Canva", false));
         assert!(!has_cjk_chars("OpenAI"));
         assert!(has_cjk_chars("OpenAI 发布"));
     }

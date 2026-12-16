@@ -127,6 +127,23 @@ test("统一后台任务中心按 进行中 -> 需要处理 -> 已完成 排序�
   expect(afterIds).not.toContain("t-err");
 });
 
+test("后台任务中心依据 targetKey 与 artifactPath 自动重建跳转与定位回调", () => {
+  upsertClientActivity({
+    id: "img-history-1",
+    kind: "ai",
+    title: "AI 生图 · 架构图",
+    message: "16:9 图解已生成",
+    status: "done",
+    targetKey: "article:art-42",
+    artifactPath: "/tmp/sip-test-chart.png",
+  });
+  const entry = mergedActivities().find((it) => it.id === "img-history-1");
+  expect(entry).toBeDefined();
+  expect(typeof entry?.onOpen).toBe("function");
+  expect(typeof entry?.onReveal).toBe("function");
+  dismissCompletedActivities();
+});
+
 test("TranscriptionCraftStage 4 步流水线阶段映射准确", () => {
   expect(resolveTranscribeStepIndex("download", 0.02)).toBe(0);
   expect(resolveTranscribeStepIndex("cohere", 0.32)).toBe(1);

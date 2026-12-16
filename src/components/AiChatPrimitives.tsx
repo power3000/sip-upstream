@@ -5,7 +5,7 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { SIP_ACCENT } from "../utils/tokens";
-import { cleanup, Clipboard, computed, effect, Scroll, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, keymap, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { escapeDismissTick, notify } from "../store/appStore";
 import {
@@ -19,11 +19,13 @@ import {
   ImageIcon,
   Layers,
   MessageSquare,
+  PenLine,
   Plus,
   RotateCcw,
   Send,
   Trash2,
   X,
+  Zap,
   Ico,
 } from "./Icons";
 import { ChatModelPicker } from "./ChatModelPicker";
@@ -31,9 +33,22 @@ import { Popup, popupAnchor } from "./Popup";
 import { QuickPromptsPopover } from "./QuickPromptsPopover";
 import { SipSpinner } from "./SipArt";
 import { SipTooltip } from "./SipTooltip";
+import {
+  extractImageRatioFromText,
+  IMAGE_ASPECT_RATIOS,
+  IMAGE_STYLE_PRESETS,
+  type ImageAspectRatio,
+  type ImageStylePresetId,
+} from "../utils/imageArtifacts";
+import {
+  filterSlashMenuItems,
+  parseSlashMenuQuery,
+  type QuickPromptScope,
+  type SlashMenuItem,
+} from "../utils/quickPrompts";
 
 export type AiComposerMode = "ask" | "draw" | "video";
-export type ImageAspectRatio = "1:1" | "16:9" | "3:4" | "4:3";
+export type { ImageAspectRatio, ImageStylePresetId };
 
 export interface AiSourceRef {
   id: string;
@@ -104,16 +119,17 @@ export function detectImageIntent(raw: string): ImageIntentResult {
   }
 
   const directGenerateImg =
-    /^(?:请|帮我|给我|麻烦|直接)?\s*(?:生成|创作|制作|做)(?:一张|一幅|一个|一只|一条|张|幅|个|只)\s*([\s\S]+)$/i;
+    /^(?:请|帮我|给我|麻烦|直接)?\s*(?:生成|创作|制作|做)(?:(一张|一幅|一个|一只|一条|几张|多张|张|幅|个|只))?\s*([\s\S]+)$/i;
   const genMatch = text.match(directGenerateImg);
-  if (genMatch) {
-    const obj = genMatch[1] ?? "";
+  if (genMatch && !/\b(?:svg|html|mermaid|infographic|code)\b|代码|矢量/i.test(text)) {
+    const hasClassifier = Boolean(genMatch[1]);
+    const obj = genMatch[2] ?? "";
     const mentionsVisual =
       /(?:图|画|照片|海报|封面|插画|插图|图标|头像|壁纸|信息图|图解|示意图|流程图|思维导图|配图|立绘|手绘|漫画|素描|水彩|油画)/i.test(
         obj
       );
     const isShortConcreteSubject =
-      obj.length <= 42 && !NON_IMAGE_GENERATION_OBJECTS.test(obj);
+      hasClassifier && obj.length <= 42 && !NON_IMAGE_GENERATION_OBJECTS.test(obj);
     if (mentionsVisual || isShortConcreteSubject) {
       return { mode: "direct", prompt: text };
     }
@@ -466,7 +482,8 @@ export function AiAnswerActionBar(props: {
   modelLabel?: () => string;
   content: () => string;
   drawing?: () => boolean;
-  onDrawDiagram?: () => void;
+  imageRatio?: () => ImageAspectRatio;
+  onDrawDiagram?: (overrideRatio?: ImageAspectRatio) => void;
   videoGenerating?: () => boolean;
   suggestVideo?: () => boolean;
   onGenerateVideo?: () => void;
@@ -474,6 +491,17 @@ export function AiAnswerActionBar(props: {
   onSaveNote?: () => void;
 }) {
   const copied = signal(false);
+  const ratioAnchor = popupAnchor();
+  const ratioMenuOpen = signal(false);
+  let lastEscBar = escapeDismissTick();
+
+  effect(() => {
+    const t = escapeDismissTick();
+    if (t !== lastEscBar) {
+      lastEscBar = t;
+      ratioMenuOpen.set(false);
+    }
+  });
 
   function handleCopy() {
     void Clipboard.write({ text: props.content() });
@@ -489,23 +517,99 @@ export function AiAnswerActionBar(props: {
       </Text>
       <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
         <If when={Boolean(props.onDrawDiagram)}>
-          <View
-            onPress={() => {
-              if (!props.drawing?.()) props.onDrawDiagram?.();
-            }}
-            role="button"
-            style={{ cursor: props.drawing?.() ? "default" : "pointer", opacity: props.drawing?.() ? 0.65 : 1 }}
-            class="flex-row items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent active:opacity-75"
-          >
-            <If
-              when={Boolean(props.drawing?.())}
-              else={<Ico icon={ImageIcon} size={10} class={SIP_ACCENT.icon} />}
+          <View class="flex-row items-center">
+            <View
+              onPress={() => {
+                if (!props.drawing?.()) props.onDrawDiagram?.();
+              }}
+              role="button"
+              style={{ cursor: props.drawing?.() ? "default" : "pointer", opacity: props.drawing?.() ? 0.65 : 1 }}
+              class="flex-row items-center gap-1 rounded-l px-1.5 py-0.5 hover:bg-accent active:opacity-75"
             >
-              <SipSpinner size={10} color={SIP_ACCENT.mark} />
+              <If
+                when={Boolean(props.drawing?.())}
+                else={<Ico icon={ImageIcon} size={10} class={SIP_ACCENT.icon} />}
+              >
+                <SipSpinner size={10} color={SIP_ACCENT.mark} />
+              </If>
+              <Text class="text-[10px] text-muted-foreground">
+                {props.drawing?.()
+                  ? "绘图中…"
+                  : props.imageRatio
+                    ? `画图解 · ${props.imageRatio()}`
+                    : "画成图解"}
+              </Text>
+            </View>
+            <If when={Boolean(props.imageRatio) && !props.drawing?.()}>
+              <View class="relative">
+                <View
+                  ref={ratioAnchor.ref}
+                  onPress={() => ratioMenuOpen.update((v) => !v)}
+                  role="button"
+                  style={{ cursor: "pointer" }}
+                  class="rounded-r px-1 py-0.5 hover:bg-accent active:opacity-75 items-center justify-center"
+                >
+                  <SipTooltip label="选择图解宽高比并立即生成" />
+                  <Ico icon={ChevronDown} size={9.5} class="text-muted-foreground" />
+                </View>
+                <If when={ratioMenuOpen()}>
+                  <Popup anchor={ratioAnchor} close={() => ratioMenuOpen.set(false)} above>
+                    <View class="rounded-xl border border-border bg-card shadow-lg p-1.5 gap-0.5" style={{ width: 196 }}>
+                      <Text class="px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                        选择比例并画成图解
+                      </Text>
+                      <Each of={[...IMAGE_ASPECT_RATIOS]}>
+                        {(spec) => {
+                          const selected = () => props.imageRatio?.() === spec().id;
+                          return (
+                            <View
+                              role="button"
+                              style={{ cursor: "pointer" }}
+                              onPress={() => {
+                                ratioMenuOpen.set(false);
+                                props.onDrawDiagram?.(spec().id);
+                              }}
+                              class={
+                                selected()
+                                  ? "flex-row items-center justify-between gap-2 rounded-lg bg-primary/10 px-2 py-1.5 active:opacity-75"
+                                  : "flex-row items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-accent active:opacity-75"
+                              }
+                            >
+                              <View class="flex-row items-center gap-2">
+                                <View
+                                  class="items-center justify-center"
+                                  style={{ width: 16, height: 16 }}
+                                >
+                                  <View
+                                    class={
+                                      selected()
+                                        ? "rounded-[2px] border border-primary"
+                                        : "rounded-[2px] border border-muted-foreground/80"
+                                    }
+                                    style={{ width: spec().boxW, height: spec().boxH }}
+                                  />
+                                </View>
+                                <View class="gap-0">
+                                  <Text class="text-[11px] font-medium text-foreground">
+                                    {spec().label}
+                                  </Text>
+                                  <Text class="text-[9.5px] text-muted-foreground">
+                                    {spec().hint}
+                                  </Text>
+                                </View>
+                              </View>
+                              <If when={selected()}>
+                                <Ico icon={Check} size={11} class={SIP_ACCENT.icon} />
+                              </If>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </Popup>
+                </If>
+              </View>
             </If>
-            <Text class="text-[10px] text-muted-foreground">
-              {props.drawing?.() ? "绘图中…" : "画成图解"}
-            </Text>
           </View>
         </If>
 
@@ -620,6 +724,9 @@ export function AiUnifiedComposer(props: {
   onModeChange: (m: AiComposerMode) => void;
   ratio: () => ImageAspectRatio;
   onRatioChange: (r: ImageAspectRatio) => void;
+  imageStyle?: () => ImageStylePresetId;
+  onImageStyleChange?: (s: ImageStylePresetId) => void;
+  scope?: QuickPromptScope;
   quickPrompts?: () => readonly ComposerQuickPrompt[];
   onPickPrompt?: (prompt: string) => void;
   hasTurns?: () => boolean;
@@ -631,6 +738,8 @@ export function AiUnifiedComposer(props: {
 }) {
   const plusAnchor = popupAnchor();
   const plusOpen = signal(false);
+  const slashDismissedVal = signal<string | null>(null);
+  const slashSelectedIdx = signal(0);
   let lastEsc = escapeDismissTick();
 
   effect(() => {
@@ -638,56 +747,324 @@ export function AiUnifiedComposer(props: {
     if (t !== lastEsc) {
       lastEsc = t;
       plusOpen.set(false);
+      if (slashMenuOpen()) {
+        slashDismissedVal.set(props.value());
+      }
     }
   });
 
-  const ratios: ImageAspectRatio[] = ["1:1", "16:9", "3:4", "4:3"];
+  const slashQuery = computed(() => parseSlashMenuQuery(props.value()));
+  const slashItems = computed<SlashMenuItem[]>(() => {
+    const q = slashQuery();
+    if (q === null) return [];
+    return filterSlashMenuItems(q, {
+      scope: props.scope ?? "all",
+      hasVideoMode: Boolean(props.onToggleVideoConfig),
+    });
+  });
+  const slashMenuOpen = computed(
+    () =>
+      !props.busy() &&
+      slashQuery() !== null &&
+      slashDismissedVal() !== props.value() &&
+      slashItems().length > 0
+  );
+
+  // Reset highlight index when filter query changes
+  let prevSlashQuery: string | null = null;
+  effect(() => {
+    const q = slashQuery();
+    if (q !== prevSlashQuery) {
+      prevSlashQuery = q;
+      slashSelectedIdx.set(0);
+    }
+  });
+
+  function applySlashItem(item: SlashMenuItem, action: "execute" | "fill") {
+    slashDismissedVal.set(null);
+    slashSelectedIdx.set(0);
+    if (item.kind === "mode") {
+      props.onModeChange(item.mode);
+      if (item.ratio) props.onRatioChange(item.ratio);
+      if (item.mode === "video" && !props.videoConfigOpen?.()) {
+        props.onToggleVideoConfig?.();
+      }
+      props.onChange("");
+      return;
+    }
+    if (action === "fill") {
+      props.onChange(item.body);
+      return;
+    }
+    props.onChange("");
+    if (props.onPickPrompt) {
+      props.onPickPrompt(item.body);
+    } else {
+      props.onChange(item.body);
+      props.onSubmit();
+    }
+  }
+
+  effect(() => {
+    if (!slashMenuOpen()) return;
+    return keymap.bind(
+      {
+        down: () => {
+          const len = slashItems().length;
+          if (len === 0) return;
+          slashSelectedIdx.update((i) => (i + 1) % len);
+        },
+        up: () => {
+          const len = slashItems().length;
+          if (len === 0) return;
+          slashSelectedIdx.update((i) => (i - 1 + len) % len);
+        },
+        tab: () => {
+          const items = slashItems();
+          const picked = items[Math.min(slashSelectedIdx(), items.length - 1)];
+          if (picked) applySlashItem(picked, "fill");
+        },
+        escape: () => {
+          slashDismissedVal.set(props.value());
+        },
+      },
+      { when: "always", repeat: true }
+    );
+  });
+
+  const liveImageIntent = computed(() => detectImageIntent(props.value()));
+  const liveRatioHint = computed(() => extractImageRatioFromText(props.value()));
+  const showImageBar = computed(
+    () =>
+      props.mode() === "draw" ||
+      (props.mode() === "ask" && liveImageIntent().mode !== "none")
+  );
+  const effectiveDisplayRatio = computed<ImageAspectRatio>(
+    () => liveRatioHint().ratio ?? props.ratio()
+  );
   const canSend = computed(() => !props.busy() && props.value().trim().length > 0);
 
   return (
-    <View class="px-3 pb-3 pt-2 bg-sidebar">
-      <View class="rounded-2xl border border-border bg-card px-3 pt-2.5 pb-2 gap-1.5 shadow-sm">
-        {/* Inline Active Draw Mode Chip (Zero Chrome in Normal Q&A Mode) */}
-        <If when={props.mode() === "draw"}>
-          <View class="flex-row items-center justify-between gap-2 pb-1">
-            <View class="flex-row items-center gap-1.5 rounded-full bg-secondary border border-border px-2.5 py-0.5">
-              <Ico icon={ImageIcon} size={11} class={SIP_ACCENT.icon} />
-              <Text class="text-[11px] font-medium text-foreground">画图模式</Text>
-              <View
-                onPress={() => props.onModeChange("ask")}
-                role="button"
-                style={{ cursor: "pointer" }}
-                class="rounded-full p-0.5 hover:bg-accent"
-              >
-                <Ico icon={X} size={10} class="text-muted-foreground" />
-              </View>
-            </View>
-            <View class="flex-row items-center gap-1">
-              <Each of={ratios}>
-                {(r) => (
-                  <View
-                    onPress={() => props.onRatioChange(r())}
-                    role="button"
-                    style={{ cursor: "pointer" }}
-                    class={
-                      props.ratio() === r()
-                        ? "rounded-md bg-primary px-1.5 py-0.5 active:opacity-75"
-                        : "rounded-md bg-secondary hover:bg-accent px-1.5 py-0.5 active:opacity-75"
-                    }
-                  >
-                    <Text
+    <View class="px-3 pb-3 pt-2 bg-sidebar gap-1.5">
+      {/* Inline `/` Slash Command Menu anchored cleanly above the composer */}
+      <If when={slashMenuOpen()}>
+        <View
+          testID="ai-slash-command-menu"
+          class="rounded-2xl border border-border bg-card shadow-lg overflow-hidden flex-col"
+          style={{ maxHeight: 268 }}
+        >
+          <Scroll style={{ maxHeight: 236 }} contentClass="p-1.5 gap-0.5">
+            <Each of={slashItems()}>
+              {(item, idx) => {
+                const isSelected = () => slashSelectedIdx() === idx();
+                const showModeHeader = () =>
+                  idx() === 0 && item().kind === "mode";
+                const showPromptHeader = () => {
+                  if (item().kind !== "prompt") return false;
+                  if (idx() === 0) return true;
+                  const prev = slashItems()[idx() - 1];
+                  return prev?.kind === "mode";
+                };
+                return (
+                  <View class="gap-0.5">
+                    <If when={showModeHeader()}>
+                      <Text class="px-2.5 pt-1 pb-0.5 text-[10px] font-semibold text-muted-foreground">
+                        创作模式
+                      </Text>
+                    </If>
+                    <If when={showPromptHeader()}>
+                      <Text class="px-2.5 pt-1.5 pb-0.5 text-[10px] font-semibold text-muted-foreground">
+                        快捷指令
+                      </Text>
+                    </If>
+                    <View
+                      role="button"
+                      style={{ cursor: "pointer" }}
+                      onPress={() => applySlashItem(item(), "execute")}
                       class={
-                        props.ratio() === r()
-                          ? "text-[10px] font-medium text-primary-foreground"
-                          : "text-[10px] text-muted-foreground"
+                        isSelected()
+                          ? "flex-row items-center justify-between gap-2 rounded-xl bg-primary/10 border border-primary/35 px-2.5 py-1.5 active:opacity-80"
+                          : "flex-row items-center justify-between gap-2 rounded-xl border border-transparent hover:bg-accent px-2.5 py-1.5 active:opacity-80"
                       }
                     >
-                      {r()}
-                    </Text>
+                      <View class="flex-row items-center gap-2 min-w-0 flex-1">
+                        <View
+                          class="w-6 h-6 rounded-lg items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: isSelected()
+                              ? "rgba(212, 99, 30, 0.16)"
+                              : "rgba(128, 128, 128, 0.10)",
+                          }}
+                        >
+                          <Ico
+                            icon={
+                              item().kind === "mode"
+                                ? (item() as Extract<SlashMenuItem, { kind: "mode" }>).mode === "video"
+                                  ? Clapperboard
+                                  : ImageIcon
+                                : Zap
+                            }
+                            size={12}
+                            class={isSelected() ? SIP_ACCENT.icon : "text-muted-foreground"}
+                          />
+                        </View>
+                        <View class="min-w-0 flex-1 gap-0.5">
+                          <View class="flex-row items-center gap-1.5 min-w-0">
+                            <Text class="text-[12px] font-medium text-foreground line-clamp-1">
+                              {item().title}
+                            </Text>
+                            <If when={Boolean(item().slash)}>
+                              <View class="rounded bg-secondary/80 px-1.5 py-0.25 shrink-0">
+                                <Text class="text-[10px] font-mono text-muted-foreground">
+                                  /{item().slash}
+                                </Text>
+                              </View>
+                            </If>
+                          </View>
+                          <Text class="text-[10.5px] text-muted-foreground line-clamp-1">
+                            {item().description}
+                          </Text>
+                        </View>
+                      </View>
+
+                      <View class="flex-row items-center gap-1 shrink-0">
+                        <If when={item().kind === "prompt"}>
+                          <View
+                            role="button"
+                            style={{ cursor: "pointer" }}
+                            onPress={() => applySlashItem(item(), "fill")}
+                            class="px-1.5 py-0.5 rounded-md hover:bg-secondary active:opacity-75 flex-row items-center gap-0.5"
+                          >
+                            <SipTooltip label="填入输入框继续编辑 (Tab)" />
+                            <Ico icon={PenLine} size={10} class="text-muted-foreground" />
+                          </View>
+                        </If>
+                        <If when={isSelected()}>
+                          <View class="rounded bg-primary/15 px-1.5 py-0.5">
+                            <Text class="text-[9.5px] font-mono text-foreground">↵</Text>
+                          </View>
+                        </If>
+                      </View>
+                    </View>
                   </View>
-                )}
-              </Each>
+                );
+              }}
+            </Each>
+          </Scroll>
+          <View class="flex-row items-center justify-between px-3 py-1 border-t border-border/60 bg-secondary/25">
+            <Text class="text-[10px] text-muted-foreground">
+              ↑↓ 选择 · ↵ 执行 · Tab 填入编辑 · Esc 关闭
+            </Text>
+            <Text class="text-[10px] text-muted-foreground">
+              {slashItems().length} 项
+            </Text>
+          </View>
+        </View>
+      </If>
+
+      <View class="rounded-2xl border border-border bg-card px-3 pt-2.5 pb-2 gap-1.5 shadow-sm">
+        {/* Inline Active Draw Mode OR Live NL Image-Intent Strip (Zero Chrome in Normal Q&A) */}
+        <If when={showImageBar()}>
+          <View class="gap-1.5 pb-1">
+            <View class="flex-row items-center justify-between gap-1.5 flex-wrap">
+              <View class="flex-row items-center gap-1.5 rounded-full bg-secondary border border-border px-2.5 py-0.5">
+                <Ico icon={ImageIcon} size={11} class={SIP_ACCENT.icon} />
+                <Text class="text-[11px] font-medium text-foreground">
+                  {props.mode() === "draw"
+                    ? "画图模式"
+                    : liveRatioHint().matchedLabel
+                      ? `自动生图 · ${liveRatioHint().matchedLabel}`
+                      : liveImageIntent().mode === "with_answer"
+                        ? "回答并配图"
+                        : "自动生图"}
+                </Text>
+                <If when={props.mode() === "draw"}>
+                  <View
+                    onPress={() => props.onModeChange("ask")}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class="rounded-full p-0.5 hover:bg-accent"
+                  >
+                    <Ico icon={X} size={10} class="text-muted-foreground" />
+                  </View>
+                </If>
+              </View>
+
+              <View class="flex-row items-center gap-1 flex-wrap">
+                <Each of={[...IMAGE_ASPECT_RATIOS]}>
+                  {(spec) => {
+                    const active = () => effectiveDisplayRatio() === spec().id;
+                    return (
+                      <View
+                        onPress={() => props.onRatioChange(spec().id)}
+                        role="button"
+                        style={{ cursor: "pointer" }}
+                        class={
+                          active()
+                            ? "flex-row items-center gap-1 rounded-md bg-primary px-1.5 py-0.5 active:opacity-75"
+                            : "flex-row items-center gap-1 rounded-md bg-secondary hover:bg-accent px-1.5 py-0.5 active:opacity-75"
+                        }
+                      >
+                        <SipTooltip label={() => `${spec().label} · ${spec().hint}`} />
+                        <View
+                          class={
+                            active()
+                              ? "rounded-[2px] border border-primary-foreground/90"
+                              : "rounded-[2px] border border-muted-foreground/75"
+                          }
+                          style={{
+                            width: Math.max(7, Math.round(spec().boxW * 0.72)),
+                            height: Math.max(7, Math.round(spec().boxH * 0.72)),
+                          }}
+                        />
+                        <Text
+                          class={
+                            active()
+                              ? "text-[10px] font-medium text-primary-foreground"
+                              : "text-[10px] text-muted-foreground"
+                          }
+                        >
+                          {spec().shortLabel}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
             </View>
+
+            <If when={Boolean(props.imageStyle && props.onImageStyleChange)}>
+              <View class="flex-row items-center gap-1 flex-wrap">
+                <Each of={[...IMAGE_STYLE_PRESETS]}>
+                  {(st) => {
+                    const active = () => props.imageStyle?.() === st().id;
+                    return (
+                      <View
+                        onPress={() => props.onImageStyleChange?.(st().id)}
+                        role="button"
+                        style={{ cursor: "pointer" }}
+                        class={
+                          active()
+                            ? "rounded-md border border-primary/50 bg-primary/10 px-1.5 py-0.5 active:opacity-75"
+                            : "rounded-md border border-border/60 bg-secondary/30 hover:bg-secondary/70 px-1.5 py-0.5 active:opacity-75"
+                        }
+                      >
+                        <SipTooltip label={() => st().desc} />
+                        <Text
+                          class={
+                            active()
+                              ? "text-[10px] font-medium text-foreground"
+                              : "text-[10px] text-muted-foreground"
+                          }
+                        >
+                          {st().label}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </If>
           </View>
         </If>
 
@@ -742,8 +1119,19 @@ export function AiUnifiedComposer(props: {
                   ? "输入想做成讲解视频的主题或角度（回车即生成 MP4）…"
                   : props.placeholder()
             }
-            onChange={(e) => props.onChange(e.value)}
+            onChange={(e) => {
+              slashDismissedVal.set(null);
+              props.onChange(e.value);
+            }}
             onSubmit={() => {
+              if (slashMenuOpen()) {
+                const items = slashItems();
+                const picked = items[Math.min(slashSelectedIdx(), items.length - 1)];
+                if (picked) {
+                  applySlashItem(picked, "execute");
+                  return;
+                }
+              }
               if (canSend()) props.onSubmit();
             }}
             class="min-h-[28px] text-[13px] text-foreground"
@@ -952,7 +1340,7 @@ export function AiComposerModeBar(props: {
   ratio: () => ImageAspectRatio;
   onRatioChange: (r: ImageAspectRatio) => void;
 }) {
-  const ratios: ImageAspectRatio[] = ["1:1", "16:9", "3:4", "4:3"];
+  const ratios: ImageAspectRatio[] = ["1:1", "3:4", "4:3", "16:9", "9:16"];
   return (
     <View class="flex-row items-center justify-between gap-2">
       <View class="flex-row items-center gap-1 rounded-lg border border-border bg-card p-0.5">

@@ -31,6 +31,12 @@ mod ffi {
             js_expr_cstr: *const c_char,
             timeout_ms: c_int,
         ) -> *mut c_char;
+        fn sip_wk_fetch_page_with_script(
+            url_cstr: *const c_char,
+            bootstrap_js_cstr: *const c_char,
+            js_expr_cstr: *const c_char,
+            timeout_ms: c_int,
+        ) -> *mut c_char;
         fn sip_free_cstr(ptr: *mut c_char);
     }
 
@@ -66,6 +72,31 @@ mod ffi {
             if s.trim().is_empty() { None } else { Some(s) }
         }
     }
+
+    pub fn fetch_page_with_script(
+        url: &str,
+        bootstrap_js: &str,
+        js_expr: &str,
+        timeout_ms: i32,
+    ) -> Option<String> {
+        let c_url = CString::new(url).ok()?;
+        let c_boot = CString::new(bootstrap_js).ok()?;
+        let c_js = CString::new(js_expr).ok()?;
+        unsafe {
+            let ptr = sip_wk_fetch_page_with_script(
+                c_url.as_ptr(),
+                c_boot.as_ptr(),
+                c_js.as_ptr(),
+                timeout_ms as c_int,
+            );
+            if ptr.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            sip_free_cstr(ptr);
+            if s.trim().is_empty() { None } else { Some(s) }
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -79,6 +110,14 @@ mod ffi {
     pub fn fetch_page_json(_url: &str, _js_expr: &str, _timeout_ms: i32) -> Option<String> {
         None
     }
+    pub fn fetch_page_with_script(
+        _url: &str,
+        _bootstrap_js: &str,
+        _js_expr: &str,
+        _timeout_ms: i32,
+    ) -> Option<String> {
+        None
+    }
 }
 
 pub fn fetch_page_via_wkwebview(
@@ -87,6 +126,16 @@ pub fn fetch_page_via_wkwebview(
     timeout_ms: i32,
 ) -> Option<serde_json::Value> {
     let raw = ffi::fetch_page_json(url, js_expr, timeout_ms)?;
+    serde_json::from_str::<serde_json::Value>(&raw).ok()
+}
+
+pub fn fetch_page_via_wkwebview_with_script(
+    url: &str,
+    bootstrap_js: &str,
+    js_expr: &str,
+    timeout_ms: i32,
+) -> Option<serde_json::Value> {
+    let raw = ffi::fetch_page_with_script(url, bootstrap_js, js_expr, timeout_ms)?;
     serde_json::from_str::<serde_json::Value>(&raw).ok()
 }
 

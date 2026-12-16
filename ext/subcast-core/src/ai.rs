@@ -639,6 +639,31 @@ pub fn answer_lang_label(code: &str) -> &'static str {
 }
 
 // i18n-ignore-start (prompts mirroring src/lib/ai.ts)
+pub fn qa_system_notes_only(title: &str, show: &str, notes: &str, instruction: Option<&str>, lang_code: &str) -> String {
+    let ans_lang = answer_lang_label(lang_code);
+    let pref = instruction
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\n\n用户的长期偏好（在不违背以上规则的前提下照做）：\n<user_preferences>\n{s}\n</user_preferences>"))
+        .unwrap_or_default();
+    let notes_block = if notes.trim().is_empty() {
+        "（本集未提供文字简介，仅提供标题与节目名）"
+    } else {
+        notes.trim()
+    };
+    format!(
+        "你是 SubCast 的节目助手，帮助中文用户理解一期播客/视频。\n\
+节目：{show}\n\
+本期：{title}\n\n\
+注意：这期节目目前尚未生成完整逐字稿，下面仅有本集公开简介（Show Notes）：\n\
+<show_notes>\n{notes_block}\n</show_notes>\n\n\
+回答规则：\n\
+- 用{ans_lang}回答，先给结论，再给依据；适度使用小标题和列表。\n\
+- 在回答开头用一句简短提示注明「当前仅基于本集标题与简介回答（尚未获取完整逐字稿）」。\n\
+- 严格基于标题与简介内容回答，绝不编造节目里未提及的细节或时间戳；涉及完整对话细节时，诚实告知需要转写逐字稿后才能查看。{pref}"
+    )
+}
+
 pub fn qa_system(title: &str, show: &str, transcript: &str, instruction: Option<&str>, lang_code: &str) -> String {
     let ans_lang = answer_lang_label(lang_code);
     let pref = instruction
@@ -774,8 +799,40 @@ pub async fn ask_episode(
     save_history: bool,
     sink: &dyn ProgressSink,
 ) -> Result<(String, Vec<ChatTurn>)> {
+    ask_episode_with_fallback(
+        ctx,
+        episode_id,
+        question,
+        provider_override,
+        model_override,
+        instruction_override,
+        lang_code,
+        reset_history,
+        save_history,
+        false,
+        sink,
+    )
+    .await
+}
+
+pub async fn ask_episode_with_fallback(
+    ctx: &CoreCtx,
+    episode_id: &str,
+    question: &str,
+    provider_override: Option<&str>,
+    model_override: Option<&str>,
+    instruction_override: Option<&str>,
+    lang_code: Option<&str>,
+    reset_history: bool,
+    save_history: bool,
+    allow_notes_fallback: bool,
+    sink: &dyn ProgressSink,
+) -> Result<(String, Vec<ChatTurn>)> {
     let ep = db::get_episode(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("节目不存在"))?;
-    let t = db::get_transcript(&ctx.db.lock(), episode_id)?.ok_or_else(|| anyhow!("没有字幕"))?;
+    let transcript_opt = db::get_transcript(&ctx.db.lock(), episode_id)?;
+    if transcript_opt.is_none() && !allow_notes_fallback {
+        return Err(anyhow!("没有字幕"));
+    }
     let resolved = settings::resolve_chat_provider(ctx, provider_override, model_override)?;
     if !settings::provider_ready(&resolved) {
         return Err(anyhow!("请先在设置里连接 AI 模型"));
@@ -789,9 +846,15 @@ pub async fn ask_episode(
             None
         }
     });
-    let zh = load_episode_zh(ctx, episode_id);
-    let tr_text = transcript_for_model(&t.segments, zh.as_deref(), 400_000);
-    let system = qa_system(&ep.title, ep.show_title.as_deref().unwrap_or(""), &tr_text, instruction, lang);
+    let system = if let Some(t) = transcript_opt {
+        let zh = load_episode_zh(ctx, episode_id);
+        let tr_text = transcript_for_model(&t.segments, zh.as_deref(), 400_000);
+        qa_system(&ep.title, ep.show_title.as_deref().unwrap_or(""), &tr_text, instruction, lang)
+    } else {
+        let raw_notes = ep.notes.as_deref().unwrap_or("");
+        let clean_notes: String = raw_notes.chars().take(12_000).collect();
+        qa_system_notes_only(&ep.title, ep.show_title.as_deref().unwrap_or(""), &clean_notes, instruction, lang)
+    };
 
     let mut history: Vec<ChatTurn> = if reset_history {
         vec![]

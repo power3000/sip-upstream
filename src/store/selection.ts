@@ -12,12 +12,12 @@ import {playbackTime} from "./study";
 import {notify} from "./appStore";
 
 export type Place="bar"|"more"|"off";
-export const names={color:"划线",translate:"翻译",quote:"收金句",lookup:"查词",note:"记笔记",ask:"问 AI",poster:"海报",read:"朗读",copy:"复制"};
+export const names={color:"划线",translate:"翻译",analyze:"析句",quote:"收金句",lookup:"查词",note:"记笔记",ask:"问 AI",poster:"海报",read:"朗读",copy:"复制"};
 export type Tool=keyof typeof names;
 export const tools=Object.keys(names) as Tool[];
 const legacy:Partial<Record<Tool,string>>={translate:"reading.selectionTranslation",poster:"reading.selectionPoster",lookup:"reading.wordCards"};
 export function defaultPlace(id:Tool):Place{
-  return ["color","translate","quote","copy"].includes(id)?"bar":"more";
+  return ["color","translate","analyze","quote","copy"].includes(id)?"bar":"more";
 }
 function preference(id:Tool){
   const key=legacy[id]??"reading.selection."+id;

@@ -19,7 +19,6 @@ use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
-use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -31,15 +30,6 @@ use tokio::net::TcpListener;
 
 pub const X_OAUTH_PORT: u16 = 41938;
 pub const X_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:41938/x-callback";
-
-static RE_SCRIPT_STYLE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<(script|style|noscript|svg|nav|footer|header|aside)[^>]*>.*?</\1>").unwrap());
-static RE_ARTICLE_TAG: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<(article|main)\b[^>]*>(.*?)</\1>").unwrap());
-static RE_BODY_TAG: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<body\b[^>]*>(.*?)</body>").unwrap());
-static RE_TITLE_TAG: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
 
 #[derive(Clone, Debug, Default)]
 struct OAuthPending {
@@ -905,32 +895,11 @@ pub async fn enrich_x_bookmark_external_link(state: &SipState, article_id: &str)
     let url = x_bookmarks::get_x_bookmark_external_url(state, article_id)?
         .ok_or_else(|| anyhow!("这条书签没有可抓取的外部网页链接"))?;
 
-    let resp = state
-        .http()
-        .get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15")
-        .send()
+    let extracted = crate::readability::fetch_and_extract_article(state, &url, true)
         .await
         .map_err(|e| anyhow!("拉取外链网页失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("外链网页返回 HTTP {}", resp.status()));
-    }
-    let raw_html = resp.text().await?;
-    let page_title = RE_TITLE_TAG
-        .captures(&raw_html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string())
-        .unwrap_or_else(|| url.clone());
-
-    let stripped = RE_SCRIPT_STYLE.replace_all(&raw_html, "");
-    let main_fragment = RE_ARTICLE_TAG
-        .captures(&stripped)
-        .and_then(|c| c.get(2))
-        .or_else(|| RE_BODY_TAG.captures(&stripped).and_then(|c| c.get(1)))
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_else(|| stripped.into_owned());
-
-    let clipped: String = main_fragment.chars().take(60_000).collect();
+    let page_title = extracted.title;
+    let clipped: String = extracted.content_html.chars().take(120_000).collect();
 
     let existing_html = state
         .rss_db

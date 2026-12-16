@@ -4,11 +4,12 @@
  * [POS]: SipShell 挂载一个词卡。按用户请求查询并异步水合词光插画、英美发音、搭配与辨析，确认收藏时才写入。书籍支持直送 Anki。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { type Bounds, AudioPlayer, cleanup, colorScheme, computed, Image, Scroll, signal, Text, View } from "nsh";
+import { type Bounds, type TextStyle, AudioPlayer, cleanup, colorScheme, computed, Image, Scroll, signal, Text, View } from "nsh";
 import { Input, TextView, type TextViewInline } from "nsh/base";
 import { sipApi } from "../api/client";
 import { notify, vocabBook } from "../store/appStore";
-import type { VocabLookupResult, VocabWord, WordAtlasEntry } from "../types";
+import type { VocabLookupResult, VocabWord, WordAtlasEntry, WordMemoryTipsResult } from "../types";
+import { bumpKnownWordsTick } from "../utils/difficultWords";
 import { formatDuration } from "../utils/format";
 import { activeThemePalette, SIP_ACCENT } from "../utils/tokens";
 import { Volume2, Square } from "./Icons";
@@ -16,12 +17,13 @@ import { SipButton } from "./SipButton";
 import { SipDialog } from "./SipDialog";
 import { lookupTool } from "../store/selection";
 
-type Source = Pick<VocabWord,"sentence"|"episodeId"|"episodeTitle"|"start"|"end"> & {
+export type WordSource = Pick<VocabWord,"sentence"|"episodeId"|"episodeTitle"|"start"|"end"> & {
   choices?:string;
   sentenceZh?:string;
   showTitle?:string;
   local?:boolean;
 };
+type Source = WordSource;
 
 export const wordCardsEnabled = lookupTool.enabled;
 export const wordCardVisible = () => !!source();
@@ -52,6 +54,10 @@ const word=signal("");
 const meaning=signal("");
 const result=signal<VocabLookupResult|null>(null);
 const atlas=signal<WordAtlasEntry|null>(null);
+const memoryTips=signal<WordMemoryTipsResult|null>(null);
+const tipsLoading=signal(false);
+const tipsError=signal("");
+const markingKnown=signal(false);
 const loading=signal(false);
 const saving=signal(false);
 const failed=signal(false);
@@ -77,6 +83,9 @@ export function closeWordCard() {
     version++;
     source.set(null);
     atlas.set(null);
+    memoryTips.set(null);
+    tipsLoading.set(false);
+    tipsError.set("");
     loading.set(false);
   }
   return true;
@@ -90,6 +99,9 @@ async function lookup(value:string) {
   meaning.set("");
   result.set(null);
   atlas.set(null);
+  memoryTips.set(null);
+  tipsLoading.set(false);
+  tipsError.set("");
   failed.set(false);
   if(!value){loading.set(false);return;}
   loading.set(true);
@@ -116,7 +128,22 @@ export function openWordCard(src:Source, selected="") {
 }
 
 // 以原生段落保留标点、换行和选区。点词只在应用内报告字符位置。
-export function LookupSentence(p:{text:string; source:Source; focus?:string; fontSize?:number; family?:string; testID?:string; onSelecting?:()=>void; onSelected?:(t:string,bounds?:Bounds|null)=>void}) {
+export function LookupSentence(p:{
+  text:string;
+  source:Source;
+  focus?:string;
+  fontSize?:number;
+  lineHeight?:number;
+  fontWeight?:TextStyle["fontWeight"];
+  family?:string;
+  color?:string;
+  textAlign?:TextStyle["textAlign"];
+  textShadow?:TextStyle["textShadow"];
+  selectable?:boolean;
+  testID?:string;
+  onSelecting?:()=>void;
+  onSelected?:(t:string,bounds?:Bounds|null)=>void;
+}) {
   const rich=computed(()=>{
   const parts:TextViewInline[]=[];
   const words=new Map<string,string>();
@@ -134,11 +161,25 @@ export function LookupSentence(p:{text:string; source:Source; focus?:string; fon
   if(end<p.text.length)parts.push({type:"text",text:p.text.slice(end)});
   return {parts,words};
   });
-  const ink=()=>activeThemePalette(colorScheme()).ink;
+  const ink=()=>p.color ?? activeThemePalette(colorScheme()).ink;
+  const fs=()=>p.fontSize ?? 18;
+  const lh=()=>p.lineHeight ?? (p.fontSize ? Math.round(p.fontSize * 1.55) : 32);
   return <TextView testID={p.testID??"lookup-sentence"} document={{blocks:[{type:"paragraph",content:rich().parts}]}}
-    selectable={true} links="report"
-    styles={{root:{fontSize:p.fontSize??18,lineHeight:p.fontSize?Math.round(p.fontSize*1.55):32,fontFamily:p.family,color:ink()},paragraph:{marginBottom:0},
-      link:{color:ink(),textDecorationLine:"none"},strong:{color:SIP_ACCENT.link(colorScheme())}}}
+    selectable={p.selectable ?? true} links="report"
+    styles={{
+      root:{
+        fontSize:fs(),
+        lineHeight:lh(),
+        fontFamily:p.family,
+        fontWeight:p.fontWeight,
+        color:ink(),
+        textAlign:p.textAlign,
+        textShadow:p.textShadow,
+      },
+      paragraph:{marginBottom:0,textAlign:p.textAlign},
+      link:{color:ink(),fontWeight:p.fontWeight,textDecorationLine:"none",textShadow:p.textShadow},
+      strong:{color:SIP_ACCENT.link(colorScheme())},
+    }}
     onSelectionChange={e=>{if(e.dragging)p.onSelecting?.();else if(e.text.trim())p.onSelected?.(e.text.trim(),e.pageBounds);}}
     onLinkPress={event=>{
       const term=rich().words.get(event.url);
@@ -247,6 +288,40 @@ export function WordCard(){
     }catch(e){notify(String(e),"error");}
     finally{sending.set(false);}
   }
+  async function loadMemoryTips(force = false) {
+    const term = lemma();
+    if (!term || tipsLoading()) return;
+    const ticket = version;
+    tipsLoading.set(true);
+    tipsError.set("");
+    try {
+      const res = await sipApi.getWordMemoryTips({
+        word: term,
+        sentence: sentence().slice(0, 400),
+        force,
+      });
+      if (ticket === version) memoryTips.set(res);
+    } catch (err) {
+      if (ticket === version) tipsError.set(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (ticket === version) tipsLoading.set(false);
+    }
+  }
+  async function markKnown() {
+    const term = lemma();
+    if (!term || markingKnown()) return;
+    markingKnown.set(true);
+    try {
+      await sipApi.addKnownWord(term);
+      bumpKnownWordsTick();
+      notify(`已将「${term}」标记为已认识，不再标为难词`);
+      closeWordCard();
+    } catch {
+      notify("标记失败，请重试", "error");
+    } finally {
+      markingKnown.set(false);
+    }
+  }
   async function collect(){
     const src=source();
     if(!src || !word() || saving() || saved() || loading())return;
@@ -293,9 +368,14 @@ export function WordCard(){
         </If>
       }
       footerLeft={
-        <If when={!!word() && options().length>1}>
-          <SipButton variant="ghost" size="sm" label="换个词" onPress={()=>void lookup("")} disabled={saving}/>
-        </If>
+        <View class="flex-row items-center gap-1.5">
+          <If when={!!word() && options().length>1}>
+            <SipButton variant="ghost" size="sm" label="换个词" onPress={()=>void lookup("")} disabled={saving}/>
+          </If>
+          <If when={!!word() && !saved()}>
+            <SipButton testID="word-known" variant="ghost" size="sm" label="已认识" onPress={markKnown} loading={markingKnown} disabled={saving}/>
+          </If>
+        </View>
       }
       footerRight={
         <>
@@ -382,6 +462,54 @@ export function WordCard(){
               </If>
             </View>
           </If>
+
+          {/* On-demand AI Memory Tips (Etymology, Roots, Confusable Words, CEFR) */}
+          <View class="gap-1.5">
+            <If when={!memoryTips() && !tipsLoading()}>
+              <View class="flex-row items-center justify-between">
+                <SipButton
+                  testID="word-memory-tips"
+                  variant="ghost"
+                  size="xs"
+                  label="AI 语境记忆技巧（词根/辨析/CEFR）"
+                  onPress={() => void loadMemoryTips(false)}
+                />
+                <If when={!!tipsError()}>
+                  <Text class="text-[11px] text-destructive line-clamp-1">{tipsError()}</Text>
+                </If>
+              </View>
+            </If>
+            <If when={tipsLoading()}>
+              <Text class={hint}>正在生成去幻觉记忆技巧…</Text>
+            </If>
+            <If when={!!memoryTips()}>
+              <View class="rounded-xl bg-[#FAF8F5] dark:bg-[#24221F] border border-border/70 px-3.5 py-2.5 gap-1.5">
+                <View class="flex-row items-center justify-between gap-2">
+                  <View class="flex-row items-center gap-1.5">
+                    <Text class="text-[11.5px] font-semibold text-foreground/85">AI 记忆技巧</Text>
+                    <If when={!!memoryTips()?.cefr}>
+                      <View class="rounded-md bg-muted px-1.5 py-0.5">
+                        <Text class="text-[10.5px] font-medium text-sip-accent">{memoryTips()!.cefr}</Text>
+                      </View>
+                    </If>
+                  </View>
+                  <SipButton variant="ghost" size="xs" label="换一批" onPress={() => void loadMemoryTips(true)} />
+                </View>
+                <If when={!!memoryTips()?.contextMeaning}>
+                  <Text class="text-[12px] leading-[18px] text-foreground/90">
+                    本句语境义：{memoryTips()!.contextMeaning}
+                  </Text>
+                </If>
+                <Each of={memoryTips()?.tips ?? []}>
+                  {(t) => (
+                    <Text class="text-[12px] leading-[18px] text-muted-foreground">
+                      · {t().kind}：{t().content}
+                    </Text>
+                  )}
+                </Each>
+              </View>
+            </If>
+          </View>
         </If>
       </If>
       <View class="border-t border-border pt-3 gap-1.5">

@@ -34,25 +34,77 @@ pub struct FolderPreferences {
     pub id: String,
     pub name: String,
     pub writeback_mode: String,
+    #[serde(default)]
+    pub folder_path: Option<String>,
 }
 
 impl RssDb {
-    pub fn update_folder_preferences(&self, prefs: &FolderPreferences) -> Result<()> {
+    pub fn update_folder_preferences(&self, prefs: &FolderPreferences) -> Result<bool> {
         let name = prefs.name.trim();
         anyhow::ensure!(!name.is_empty(), "请填写名称");
         anyhow::ensure!(matches!(prefs.writeback_mode.as_str(), "managed_block" | "readonly"), "请选择读写方式");
+
+        let mut path_changed = false;
+        let new_folder: Option<(String, String)> = if let Some(raw) = prefs.folder_path.as_deref() {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                let pb = std::path::PathBuf::from(trimmed);
+                anyhow::ensure!(pb.is_dir(), "文件夹不存在：{trimmed}");
+                let canon = std::fs::canonicalize(&pb)
+                    .unwrap_or(pb)
+                    .to_string_lossy()
+                    .to_string();
+                let current_path: Option<String> = self
+                    .conn()
+                    .query_row(
+                        "SELECT folder_path FROM obsidian_sources WHERE id=?1",
+                        params![prefs.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if current_path.as_deref() != Some(canon.as_str()) {
+                    for other in self.list_obsidian_sources()? {
+                        if other.id == prefs.id {
+                            continue;
+                        }
+                        let p = std::path::Path::new(&canon);
+                        let old = std::path::Path::new(&other.folder_path);
+                        if p == old || (other.recursive && p.starts_with(old)) || old.starts_with(p) {
+                            anyhow::bail!("与已添加的「{}」重复，请选择其他文件夹", other.name);
+                        }
+                    }
+                    let vault_root = crate::obsidian_source::detect_vault_root(std::path::Path::new(&canon));
+                    path_changed = true;
+                    Some((canon, vault_root))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let tx = self.conn().unchecked_transaction()?;
-        let changed = tx.execute(
-            "UPDATE obsidian_sources SET name=?1, writeback_mode=?2 WHERE id=?3",
-            params![name, prefs.writeback_mode, prefs.id],
-        )?;
+        let changed = if let Some((ref folder_path, ref vault_root)) = new_folder {
+            tx.execute(
+                "UPDATE obsidian_sources SET name=?1, writeback_mode=?2, folder_path=?3, vault_root=?4 WHERE id=?5",
+                params![name, prefs.writeback_mode, folder_path, vault_root, prefs.id],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE obsidian_sources SET name=?1, writeback_mode=?2 WHERE id=?3",
+                params![name, prefs.writeback_mode, prefs.id],
+            )?
+        };
         anyhow::ensure!(changed == 1, "文件夹已移除");
         tx.execute(
             "UPDATE articles SET source_name=?1 WHERE source_id=?2 AND origin='obsidian'",
             params![name, prefs.id],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(path_changed)
     }
 
     pub fn set_obsidian_source_group(&self, id: &str, group_name: &str) -> Result<()> {

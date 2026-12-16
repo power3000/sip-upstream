@@ -12,7 +12,7 @@ use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use subcast_core::ctx::{CoreCtx, ProgressEvent, ProgressSink};
@@ -176,9 +176,21 @@ impl SipState {
                     Arc::clone(&book_db),
                     data_dir.clone(),
                 )?;
-                // Reuse SubCast's default data directory so existing subscriptions,
-                // downloaded ASR models, and transcripts work seamlessly without Keychain prompts.
-                let subcast = Arc::new(CoreCtx::open(None)?);
+                // Store Sip's media/AI/vocab core independently under `<sip_data_dir>/media-core`
+                // while performing a one-time, non-destructive import from legacy SubCast data
+                // if present (preserving subscriptions, transcripts, ASR models, and vocab).
+                // Explicit `SUBCAST_DATA_DIR` env override (used by tests) continues to be honored.
+                let explicit_subcast_dir = std::env::var("SUBCAST_DATA_DIR")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                let subcast = if explicit_subcast_dir.is_some() {
+                    Arc::new(CoreCtx::open(None)?)
+                } else {
+                    let sip_media_dir = data_dir.join("media-core");
+                    migrate_legacy_subcast_dir_if_needed(&sip_media_dir);
+                    Arc::new(CoreCtx::open(Some(sip_media_dir))?)
+                };
                 if let Ok(eff) = subcast_core::settings::load_effective(&subcast) {
                     if let Some(n) = eff["cliMaxConcurrency"].as_u64() {
                         subcast_core::agents::set_max_parallel(n as usize);
@@ -202,6 +214,17 @@ impl SipState {
                     preview_order: Arc::new(Mutex::new(VecDeque::new())),
                     data_dir,
                 });
+                let hook_state = Arc::clone(&arc);
+                subcast_core::llm::set_key_persist_hook(Arc::new(move |provider, secret| {
+                    let mut guard = hook_state.local_keys.lock();
+                    let trimmed = secret.trim();
+                    if trimmed.is_empty() {
+                        guard.remove(provider);
+                    } else {
+                        guard.insert(provider.to_string(), trimmed.to_string());
+                    }
+                    let _ = save_local_keys_file(&hook_state.data_dir, &guard);
+                }));
                 crate::obsidian_source::start_or_refresh_watcher(Arc::clone(&arc));
                 crate::mcp_server::start_mcp_server(Arc::clone(&arc));
                 Ok(arc)
@@ -293,19 +316,22 @@ impl SipState {
         error: Option<String>,
     ) {
         let now = chrono::Utc::now().timestamp_millis();
-        self.tasks.lock().insert(
-            id.to_string(),
-            TaskStatus {
-                id: id.to_string(),
-                kind: kind.to_string(),
-                stage: stage.to_string(),
-                progress: progress.clamp(0.0, 1.0),
-                message: message.into(),
-                done,
-                error,
-                updated_at: now,
-            },
-        );
+        let status = TaskStatus {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            stage: stage.to_string(),
+            progress: progress.clamp(0.0, 1.0),
+            message: message.into(),
+            done,
+            error,
+            updated_at: now,
+        };
+        {
+            self.tasks.lock().insert(id.to_string(), status.clone());
+        }
+        if done {
+            crate::activity_history::record_backend_task(self, &status);
+        }
     }
 
     pub fn list_tasks(&self) -> Vec<TaskStatus> {
@@ -527,6 +553,113 @@ impl ProgressSink for LlmStreamSink {
     }
 }
 
+/// One-time, non-destructive migration from legacy SubCast data directory into Sip's
+/// isolated `<sip_data_dir>/media-core` directory.
+/// - Uses SQLite `VACUUM INTO` (with raw db+wal+shm fallback) so WAL-mode live databases
+///   are snapshotted consistently without losing uncheckpointed writes.
+/// - Hard-links large read-only assets (ASR/TTS models, ffmpeg/yt-dlp bins, media caches)
+///   with automatic copy fallback across volumes, so uninstalling SubCast never breaks Sip
+///   and disk usage stays minimal.
+fn migrate_legacy_subcast_dir_if_needed(sip_media_dir: &Path) {
+    let Ok(legacy_dir) = subcast_core::ctx::default_data_dir() else {
+        return;
+    };
+    migrate_legacy_subcast_from(&legacy_dir, sip_media_dir);
+}
+
+fn migrate_legacy_subcast_from(legacy_dir: &Path, sip_media_dir: &Path) {
+    let marker = sip_media_dir.join(".migrated-from-subcast-v1");
+    let target_db = sip_media_dir.join("subcast.db");
+    if marker.exists() || target_db.exists() {
+        return;
+    }
+    if legacy_dir == sip_media_dir {
+        return;
+    }
+    let legacy_db = legacy_dir.join("subcast.db");
+    if !legacy_db.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(sip_media_dir).is_err() {
+        return;
+    }
+
+    // 1. Consistent SQLite snapshot (includes uncheckpointed WAL data)
+    let tmp_db = sip_media_dir.join("subcast.db.migrating");
+    let _ = std::fs::remove_file(&tmp_db);
+    let vacuum_ok = rusqlite::Connection::open_with_flags(
+        &legacy_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| {
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+        conn.execute("VACUUM INTO ?1", [tmp_db.to_string_lossy().as_ref()])
+    })
+    .is_ok();
+
+    if vacuum_ok && tmp_db.exists() {
+        if std::fs::rename(&tmp_db, &target_db).is_err() {
+            let _ = std::fs::remove_file(&tmp_db);
+            return;
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_db);
+        if std::fs::copy(&legacy_db, &target_db).is_err() {
+            return;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let src_side = legacy_dir.join(format!("subcast.db{suffix}"));
+            if src_side.exists() {
+                let _ = std::fs::copy(&src_side, sip_media_dir.join(format!("subcast.db{suffix}")));
+            }
+        }
+    }
+
+    // 2. Hard-link (or copy across filesystems) models, binaries, and media caches
+    const SUBITEMS: &[&str] = &[
+        "models",
+        "tts-models",
+        "bin",
+        "audio-cache",
+        "video-cache",
+        "tts-cache",
+        "clips",
+        "dub-cache",
+        "streams.json",
+    ];
+    for name in SUBITEMS {
+        let src = legacy_dir.join(name);
+        if src.exists() {
+            let dst = sip_media_dir.join(name);
+            let _ = link_or_copy_entry(&src, &dst);
+        }
+    }
+
+    let _ = std::fs::write(&marker, format!("migrated_from={}\n", legacy_dir.display()));
+}
+
+fn link_or_copy_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".DS_Store" {
+                continue;
+            }
+            let _ = link_or_copy_entry(&entry.path(), &dst.join(name));
+        }
+        return Ok(());
+    }
+    if meta.file_type().is_file() && !dst.exists() {
+        if std::fs::hard_link(src, dst).is_err() {
+            std::fs::copy(src, dst)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +771,55 @@ mod tests {
         streams.lock().get_mut(key).unwrap().push_str("世界!");
         let (d2, off2, r2) = read(off1);
         assert_eq!((d2.as_str(), off2, r2), ("世界!", 13, false));
+    }
+
+    #[test]
+    fn migrates_legacy_subcast_dir_once_and_stays_isolated() {
+        let root = std::env::temp_dir().join(format!("sip-migrate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy = root.join("legacy-subcast");
+        let sip_media = root.join("sip-media-core");
+        std::fs::create_dir_all(legacy.join("models")).unwrap();
+        std::fs::write(legacy.join("models/whisper.bin"), b"model-bytes").unwrap();
+
+        // Create a WAL-mode SQLite db with an active row
+        let conn = rusqlite::Connection::open(legacy.join("subcast.db")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES('a','hello');",
+        )
+        .unwrap();
+
+        migrate_legacy_subcast_from(&legacy, &sip_media);
+        assert!(sip_media.join(".migrated-from-subcast-v1").exists());
+        assert!(sip_media.join("subcast.db").exists());
+        assert_eq!(
+            std::fs::read(sip_media.join("models/whisper.bin")).unwrap(),
+            b"model-bytes"
+        );
+
+        // Verify migrated DB has the WAL row and modifying Sip DB does not touch legacy DB
+        let sip_conn = rusqlite::Connection::open(sip_media.join("subcast.db")).unwrap();
+        let val: String = sip_conn
+            .query_row("SELECT v FROM kv WHERE k='a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "hello");
+        sip_conn
+            .execute("UPDATE kv SET v='sip-only' WHERE k='a'", [])
+            .unwrap();
+        let legacy_val: String = conn
+            .query_row("SELECT v FROM kv WHERE k='a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy_val, "hello");
+
+        // Second call must be a no-op (never overwrites Sip changes)
+        migrate_legacy_subcast_from(&legacy, &sip_media);
+        let sip_val_after: String = sip_conn
+            .query_row("SELECT v FROM kv WHERE k='a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sip_val_after, "sip-only");
+
+        drop(sip_conn);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

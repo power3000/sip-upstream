@@ -25,7 +25,7 @@ test("本地文件夹共用订阅入口，支持建议、浏览、改名和取�
   await app.waitFor("text:风中的书页");
   expect(app.shows("text:[读书笔记](https://example.org)")).toBe(false);
   await app.keyboard.press("mod+,");
-  await app.press("id:settings-nav-feeds");
+  await app.press("id:settings-nav-folders");
   await app.waitFor("id:folder-edit-0");
   await app.press("id:folder-edit-0");
   await app.clear("id:folder-name");

@@ -340,21 +340,40 @@ fn resolve_id_from_settings(
             });
         }
     }
+    let preset = PROVIDER_PRESETS.iter().find(|x| x.id == id);
     let p = &s["providers"][id];
     if p.is_object() {
-        let protocol = p["protocol"].as_str().unwrap_or("openai").to_string();
-        let base_url = p["baseUrl"].as_str().unwrap_or("").to_string();
+        let protocol = p["protocol"]
+            .as_str()
+            .filter(|x| !x.trim().is_empty())
+            .or_else(|| preset.map(|pr| pr.protocol))
+            .unwrap_or("openai")
+            .to_string();
+        let base_url = p["baseUrl"]
+            .as_str()
+            .filter(|x| !x.trim().is_empty())
+            .or_else(|| preset.map(|pr| pr.base_url))
+            .unwrap_or("")
+            .to_string();
         let raw_model = model_override
             .filter(|m| !m.is_empty())
             .or_else(|| p["model"].as_str().filter(|m| !m.is_empty()))
+            .or_else(|| preset.map(|pr| pr.model))
             .unwrap_or("");
         let model = normalize_model_id(id, &base_url, raw_model);
         let effort = effort_override
             .filter(|e| !e.is_empty())
             .or_else(|| p["effort"].as_str().filter(|e| !e.is_empty()))
             .map(str::to_string);
-        let group = p["group"].as_str().unwrap_or("provider").to_string();
-        let needs_key = p["needsKey"].as_bool().unwrap_or(group != "local");
+        let group = p["group"]
+            .as_str()
+            .filter(|x| !x.trim().is_empty())
+            .or_else(|| preset.map(|pr| pr.group))
+            .unwrap_or("provider")
+            .to_string();
+        let needs_key = p["needsKey"]
+            .as_bool()
+            .unwrap_or_else(|| preset.map(|pr| pr.needs_key).unwrap_or(group != "local"));
         if protocol == "cli" || !base_url.is_empty() || !model.is_empty() {
             return Some(ResolvedProvider {
                 provider: llm::Provider { id: id.to_string(), protocol, base_url, model, effort },
@@ -363,7 +382,7 @@ fn resolve_id_from_settings(
             });
         }
     }
-    if let Some(preset) = PROVIDER_PRESETS.iter().find(|x| x.id == id) {
+    if let Some(preset) = preset {
         let raw_model = model_override.filter(|m| !m.is_empty()).unwrap_or(preset.model);
         return Some(ResolvedProvider {
             provider: llm::Provider {
@@ -393,7 +412,7 @@ pub fn provider_ready(r: &ResolvedProvider) -> bool {
 fn is_lightweight_auxiliary_task(task_provider_key: &str) -> bool {
     matches!(
         task_provider_key,
-        "translateProvider" | "bilingualProvider" | "chaptersProvider"
+        "translateProvider" | "bilingualProvider" | "titleProvider" | "chaptersProvider"
     )
 }
 
@@ -733,5 +752,20 @@ mod tests {
         });
         let tr_explicit = resolve_task_provider(&s_explicit, "translateProvider", "translateModel", None, None).unwrap();
         assert_eq!(tr_explicit.provider.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn partial_chatgpt_provider_inherits_preset_fields() {
+        let s = json!({
+            "defaultProvider": "cli-codex",
+            "providers": {
+                "chatgpt": { "model": "gpt-5.4" }
+            }
+        });
+        let resolved = resolve_task_provider(&s, "chatProvider", "chatModel", Some("chatgpt"), Some("gpt-5.4")).unwrap();
+        assert_eq!(resolved.provider.id, "chatgpt");
+        assert_eq!(resolved.provider.protocol, "chatgpt-siwc");
+        assert_eq!(resolved.provider.base_url, "https://api.openai.com/v1");
+        assert_eq!(resolved.provider.model, "gpt-5.4");
     }
 }

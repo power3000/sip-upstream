@@ -97,6 +97,7 @@ import { groupDialogOpen } from "./FeedGroups";
 import { LocalFolderDialog, dismissFolderDialog } from "./SettingsObsidianPanel";
 import { PlatformIcon } from "./PlatformIcon";
 import { SelectionTranslation, closeTranslation, translatingSelection } from "./SelectionTools";
+import { SentenceAnalysisDialog, closeSentenceAnalysis, sentenceAnalysisVisible } from "./SentenceAnalysisDialog";
 import { WordCard, closeWordCard, wordCardVisible } from "./WordCard";
 import { Sidebar } from "./Sidebar";
 import { SocialLoginDialog } from "./SocialLoginDialog";
@@ -197,6 +198,7 @@ export function SipShell(props: PosterOptions = {}) {
       openSipDialogCount() > 0 ||
       configuringTools() ||
       translatingSelection() ||
+      sentenceAnalysisVisible() ||
       wordCardVisible() ||
       commandOpen() ||
       posterDraft() ||
@@ -263,7 +265,7 @@ export function SipShell(props: PosterOptions = {}) {
         return;
       }
       if (socialLoginPrompt()) { socialLoginPrompt.set(null); return; }
-      if (closeTranslation() || closeWordCard() || dismissFolderDialog()) return;
+      if (closeTranslation() || closeSentenceAnalysis() || closeWordCard() || dismissFolderDialog()) return;
       if (groupDialogOpen()) { groupDialogOpen.set(false); return; }
       if (onboardingOpen()) {
         onboardingOpen.set(false);
@@ -624,6 +626,7 @@ export function SipShell(props: PosterOptions = {}) {
       {/* Global Overlays & Modals */}
       <WordCard />
       <SelectionTranslation />
+      <SentenceAnalysisDialog />
       <LocalFolderDialog />
       <FeedGroupDialog />
       <SubscriptionActionDialog />

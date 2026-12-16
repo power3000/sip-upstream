@@ -23,6 +23,7 @@ import {
   type ViewRef,
 } from "nsh";
 import { colorScheme } from "nsh";
+import { Menu } from "nsh/desktop";
 import { SelectionBar,selectionAction } from "./SelectionTools";
 import { TtsTransportBar } from "./TtsTransportBar";
 import { resolveActiveTtsProfile } from "../utils/ttsCatalog";
@@ -45,6 +46,7 @@ import { xDeleteDialogTarget } from "../store/xBookmarks";
 import {
   activeArticle,
   applyHydratedArticle,
+  clipExternalLinkToFolder,
   archiveAndAdvance,
   articleChat,
   articleChatBusy,
@@ -77,6 +79,7 @@ import {
   saveHighlight,
   sidebarVisible,
   sipSettings,
+  openArticleFromCommand,
   subscribeSmart,
   tryPromptSocialLogin,
   toggleArticleBookmark,
@@ -85,6 +88,7 @@ import {
   unifiedSettings,
   updateCompanionPrefs,
   updateSipTypography,
+  vocabBook,
 } from "../store/appStore";
 import {
   resolveEnglishFontFamily,
@@ -120,6 +124,10 @@ import { FontChipStrip } from "./FontPicker";
 import { SocialAvatar } from "./SocialAvatar";
 import { SIP_BACKDROP, SIP_LAYOUT } from "../utils/tokens";
 import {
+  applyDifficultWordsToDocument,
+  knownWordsTick,
+} from "../utils/difficultWords";
+import {
   applyHighlightsToDocument,
   HIGHLIGHT_PALETTE,
   parseHighlightColor,
@@ -137,15 +145,17 @@ import {
   buildDiagramPromptFromAnswer,
   extractAnswerSources,
   detectImageIntent,
-  enrichImagePromptWithContext,
   parseImageCommand,
   type AiComposerMode,
   type ImageAspectRatio,
 } from "./AiChatPrimitives";
 import { expandSlashQuickPrompt } from "../utils/quickPrompts";
+import { useChatImageGen } from "../utils/useChatImageGen";
 import { useChatVideoGen } from "../utils/useChatVideoGen";
-import { detectVideoIntent, shouldSuggestVideoForAnswer } from "../utils/videoArtifacts";
-import { VideoGenPopover, VideoGenProgressBar } from "./VideoGenPopover";
+import type { AiImageArtifactData } from "../utils/imageArtifacts";
+import { detectVideoIntent, shouldSuggestVideoForAnswer, type VideoAspectRatio } from "../utils/videoArtifacts";
+import { ImageGenErrorCard, ImageGenProgressBar } from "./AiImageArtifactCard";
+import { VideoGenErrorCard, VideoGenPopover, VideoGenProgressBar } from "./VideoGenPopover";
 import { auxiliaryModelHealth } from "../utils/auxiliaryModelHealth";
 import {
   Archive,
@@ -195,6 +205,9 @@ import { Splitter } from "./Splitter";
 import { isFromWalk, WalkReturn } from "./WalkView";
 
 const articleContextMenu = () => [
+  { id: "openLink", label: "打开链接" },
+  { id: "copyLink", label: "复制链接" },
+  { id: "clipLink", label: "抓取" },
   ...tools.filter(id=>id!=="read"&&prefs[id].enabled()).map(id=>({id,label:names[id]})),
 ];
 
@@ -771,11 +784,51 @@ export function ArticleReader() {
     return prepareDocumentImages(baseDoc, { baseUrl: art.link });
   });
 
-  // Reactive TextViewDocument with persistent colored in-article highlights injected
+  // Offline difficult-word & vocab-book recall scanner (zero-latency local SQLite dict)
+  const scannedWords = signal<import("../types").ScannedWordItem[]>([]);
+  let scanWordsTicket = 0;
+
+  effect(() => {
+    const art = activeArticle();
+    const level = sipSettings().englishLevel ?? "off";
+    const _tick = knownWordsTick();
+    const _vocab = vocabBook()?.words?.length ?? 0;
+    const html = rawOriginalHtml();
+    if (!art || level === "off" || !html || !isPredominantlyForeignArticle(html, art.title)) {
+      scannedWords.set([]);
+      return;
+    }
+    const plain = html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!plain) {
+      scannedWords.set([]);
+      return;
+    }
+    const ticket = ++scanWordsTicket;
+    void sipApi
+      .scanDifficultWords(plain.slice(0, 60_000), level)
+      .then((res) => {
+        if (ticket === scanWordsTicket) {
+          scannedWords.set(res.words ?? []);
+        }
+      })
+      .catch(() => {
+        if (ticket === scanWordsTicket) scannedWords.set([]);
+      });
+  });
+
+  // Reactive TextViewDocument with persistent colored in-article highlights + offline difficult words injected
   const highlightedDoc = computed(() => {
     const prepared = preparedArticleDoc();
     if (!prepared) return null;
-    return applyHighlightsToDocument(prepared.doc, articleHighlights(), colorScheme());
+    const scheme = colorScheme();
+    const withHl = applyHighlightsToDocument(prepared.doc, articleHighlights(), scheme);
+    const dw = scannedWords();
+    return dw.length > 0 ? applyDifficultWordsToDocument(withHl, dw, scheme) : withHl;
   });
 
   function copyCurrentMarkdown() {
@@ -793,8 +846,6 @@ export function ArticleReader() {
   }
 
   const aiChatMode = signal<AiComposerMode>("ask");
-  const aiImageRatio = signal<ImageAspectRatio>("1:1");
-  const aiImageBusy = signal(false);
   const jumpedArticleTurnIdx = signal<number | null>(null);
   const articleTurnRefs = new Map<number, ViewRef>();
   let articleJumpTimer: ReturnType<typeof setTimeout> | null = null;
@@ -802,12 +853,29 @@ export function ArticleReader() {
     if (articleJumpTimer) clearTimeout(articleJumpTimer);
   });
   const aiDrawingTurnIdx = signal<number | null>(null);
-  const articleVideoGen = useChatVideoGen();
+  const articleImageGen = useChatImageGen(() => `article:${activeArticle()?.id ?? ""}`);
+  const articleVideoGen = useChatVideoGen(() => `article:${activeArticle()?.id ?? ""}`);
+  const pendingArticleVideoReplies = new Map<
+    string,
+    Array<{ role: "assistant"; content: string; model: string; createdAt: number }>
+  >();
+
+  effect(() => {
+    const aid = activeArticle()?.id;
+    if (!aid) return;
+    const queued = pendingArticleVideoReplies.get(aid);
+    if (queued && queued.length > 0) {
+      pendingArticleVideoReplies.delete(aid);
+      articleChat.update((list) => [...list, ...queued]);
+    }
+  });
 
   async function runArticleVideoGen(promptText: string, displayUserLabel?: string) {
     const cleanPrompt = promptText.trim() || `请将《${displayTitle()}》做成一条通俗有洞见的知识讲解短视频`;
-    if (articleVideoGen.busy() || aiImageBusy() || articleChatBusy()) return;
+    if (articleVideoGen.busy()) return;
     const art = activeArticle();
+    const originArticleId = art?.id ?? "";
+    const targetKey = `article:${originArticleId}`;
     articleChat.update((list) => [
       ...list,
       { role: "user", content: displayUserLabel || `/视频 ${cleanPrompt}`, createdAt: Date.now() },
@@ -815,30 +883,53 @@ export function ArticleReader() {
     const images: Array<{ url: string; caption?: string }> = [];
     if (art?.image) images.push({ url: art.image, caption: displayTitle() });
     await articleVideoGen.start({
+      targetKey,
       prompt: cleanPrompt,
       title: displayTitle(),
       sourceText: (art?.rewriteBody || art?.summary || "").slice(0, 12000),
       sourceHtml: art?.contentHtml || "",
       contentKind: "article",
       images,
+      onOpen: () => {
+        inspectorVisible.set(true);
+        inspectorTab.set("ai");
+        if (originArticleId && activeArticle()?.id !== originArticleId) {
+          void openArticleFromCommand(originArticleId);
+        }
+      },
       onSuccess: (markdown, modelLabel) => {
-        articleChat.update((list) => [
-          ...list,
-          { role: "assistant", content: markdown, model: modelLabel, createdAt: Date.now() },
-        ]);
+        const turn = { role: "assistant" as const, content: markdown, model: modelLabel, createdAt: Date.now() };
+        if (activeArticle()?.id === originArticleId) {
+          articleChat.update((list) => [...list, turn]);
+        } else if (originArticleId) {
+          const prev = pendingArticleVideoReplies.get(originArticleId) ?? [];
+          pendingArticleVideoReplies.set(originArticleId, [...prev, turn]);
+        }
       },
       onError: (errMd) => {
-        articleChat.update((list) => [
-          ...list,
-          { role: "assistant", content: errMd, model: "VideoGen", createdAt: Date.now() },
-        ]);
+        const turn = { role: "assistant" as const, content: errMd, model: "VideoGen", createdAt: Date.now() };
+        if (activeArticle()?.id === originArticleId) {
+          articleChat.update((list) => [...list, turn]);
+        } else if (originArticleId) {
+          const prev = pendingArticleVideoReplies.get(originArticleId) ?? [];
+          pendingArticleVideoReplies.set(originArticleId, [...prev, turn]);
+        }
       },
     });
   }
 
-  async function runArticleImageGen(promptText: string, displayUserLabel?: string, turnIdx?: number) {
-    if (!promptText.trim() || aiImageBusy() || articleChatBusy()) return;
-    aiImageBusy.set(true);
+  async function runArticleImageGen(
+    promptText: string,
+    displayUserLabel?: string,
+    turnIdx?: number,
+    overrideRatio?: ImageAspectRatio,
+    rawPrompt?: string
+  ) {
+    if (!promptText.trim() || articleImageGen.busy()) return;
+    if (overrideRatio) articleImageGen.setRatio(overrideRatio);
+    const art = activeArticle();
+    const originArticleId = art?.id ?? "";
+    const targetKey = `article:${originArticleId}`;
     if (turnIdx !== undefined) aiDrawingTurnIdx.set(turnIdx);
     const now = Date.now();
     articleChat.update((list) => [
@@ -846,48 +937,62 @@ export function ArticleReader() {
       { role: "user", content: displayUserLabel || `/画图 ${promptText}`, createdAt: now },
     ]);
     try {
-      const art = activeArticle();
-      const enrichedPrompt = enrichImagePromptWithContext(promptText, {
+      await articleImageGen.start({
+        targetKey,
+        prompt: promptText,
+        rawPrompt: rawPrompt || promptText,
         title: displayTitle() || art?.title || "",
         body: art?.contentHtml || art?.summary || "",
         kindLabel: "文章",
-      });
-      const res = await sipApi.generateChatImage({
-        prompt: enrichedPrompt,
-        aspectRatio: aiImageRatio(),
-      });
-      const caption = res.revisedPrompt ? `\n\n${res.revisedPrompt}` : "";
-      articleChat.update((list) => [
-        ...list,
-        {
-          role: "assistant",
-          content: `${res.markdown}${caption}`,
-          model: `${res.provider} · ${res.model} (${(res.elapsedMs / 1000).toFixed(1)}s)`,
-          createdAt: Date.now(),
+        aspectRatio: overrideRatio,
+        onOpen: () => {
+          inspectorVisible.set(true);
+          inspectorTab.set("ai");
+          if (originArticleId && activeArticle()?.id !== originArticleId) {
+            void openArticleFromCommand(originArticleId);
+          }
         },
-      ]);
-      notify("图解已生成，点击图片可放大查看");
-    } catch (e) {
-      const msg = String(e).replace(/^Error:\s*/, "");
-      articleChat.update((list) => [
-        ...list,
-        {
-          role: "assistant",
-          content: `生图失败：${msg}\n\n你可以在「设置 → AI 模型 → 按场景分配 → 对话生图与视觉图解」中切换或配置生图模型。`,
-          model: "ImageGen",
-          createdAt: Date.now(),
+        onSuccess: (markdown, modelLabel) => {
+          const turn = { role: "assistant" as const, content: markdown, model: modelLabel, createdAt: Date.now() };
+          if (activeArticle()?.id === originArticleId) {
+            articleChat.update((list) => [...list, turn]);
+          } else if (originArticleId) {
+            const prev = pendingArticleVideoReplies.get(originArticleId) ?? [];
+            pendingArticleVideoReplies.set(originArticleId, [...prev, turn]);
+          }
         },
-      ]);
-      notify(`生图失败：${msg}`, "error");
+        onError: (errMd) => {
+          const turn = { role: "assistant" as const, content: errMd, model: "ImageGen", createdAt: Date.now() };
+          if (activeArticle()?.id === originArticleId) {
+            articleChat.update((list) => [...list, turn]);
+          } else if (originArticleId) {
+            const prev = pendingArticleVideoReplies.get(originArticleId) ?? [];
+            pendingArticleVideoReplies.set(originArticleId, [...prev, turn]);
+          }
+        },
+      });
     } finally {
-      aiImageBusy.set(false);
       aiDrawingTurnIdx.set(null);
     }
   }
 
+  function handleRedrawArticleImage(image: AiImageArtifactData, nextRatio: ImageAspectRatio) {
+    const basePrompt = image.rawPrompt || image.prompt || `《${displayTitle()}》核心视觉图解`;
+    void runArticleImageGen(basePrompt, `按 ${nextRatio} 重画图解`, undefined, nextRatio, basePrompt);
+  }
+
+  function handleArticleImageToVideo(image: AiImageArtifactData) {
+    const vidRatio: VideoAspectRatio = image.aspectRatio === "4:3" ? "16:9" : image.aspectRatio;
+    articleVideoGen.updateOptions({ aspectRatio: vidRatio });
+    void runArticleVideoGen(
+      image.rawPrompt || image.prompt || `请基于《${displayTitle()}》生成一条知识讲解短视频`,
+      `按 ${vidRatio} 将图解延伸为讲解视频`
+    );
+  }
+
   async function submitAiQuestion(preset?: string) {
     const rawQ = (preset ?? aiQuestion()).trim();
-    if (!rawQ || articleChatBusy() || aiImageBusy() || articleVideoGen.busy()) return;
+    if (!rawQ || articleChatBusy()) return;
     if (!preset) aiQuestion.set("");
     const q = expandSlashQuickPrompt(rawQ, "article") ?? rawQ;
     const vidIntent = detectVideoIntent(q);
@@ -899,7 +1004,7 @@ export function ArticleReader() {
     const intent = detectImageIntent(q);
     if (aiChatMode() === "draw" || intent.mode === "direct") {
       const promptText = intent.mode === "direct" ? intent.prompt : (parseImageCommand(q) || q);
-      await runArticleImageGen(promptText, q);
+      await runArticleImageGen(promptText, q, undefined, undefined, q);
       return;
     }
     await askActiveArticle(q);
@@ -909,7 +1014,10 @@ export function ArticleReader() {
       if (last) {
         await runArticleImageGen(
           buildDiagramPromptFromAnswer(last.content, displayTitle()),
-          "自动配图"
+          "自动配图",
+          undefined,
+          undefined,
+          q
         );
       }
     }
@@ -1053,7 +1161,16 @@ export function ArticleReader() {
     }
   }
 
-  function handleTextContextMenu(e: { id: string }) {
+  function handleTextContextMenu(e: { id: string; url?: string | null }) {
+    if (e.id === "clipLink") {
+      const candidate = (e.url || "").trim() || selectedText().trim();
+      if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
+        void clipExternalLinkToFolder(candidate);
+      } else {
+        notify("请右键点击文章中的外部链接进行抓取", "error");
+      }
+      return;
+    }
     if(!activeArticle()||!selectedText()||!tools.includes(e.id as Tool))return;
     if(e.id==="note"){selectionNoteOpen.set(true);return;}
     selectionAction(e.id as Tool,{passage,close:dismissSelection,ask:askSelectedText});
@@ -2162,6 +2279,7 @@ export function ArticleReader() {
                         order={() => sipSettings().bilingualOrder ?? "orig-first"}
                         style={() => sipSettings().bilingualStyle ?? "subtle"}
                         busy={bilingualBusy}
+                        difficultWords={scannedWords}
                         fontFamily={activeFontFamily}
                         fontSize={() => sipSettings().fontSize}
                         lineHeight={() => sipSettings().lineHeight}
@@ -2319,7 +2437,21 @@ export function ArticleReader() {
                               }
                             };
                             return (
-                              <View class="rounded-2xl border border-border bg-secondary p-3.5 gap-3">
+                              <View
+                                class="rounded-2xl border border-border bg-secondary p-3.5 gap-3"
+                                onContextMenu={(ev) => {
+                                  const targetUrl = lc().url;
+                                  if (!targetUrl) return;
+                                  void Menu.popup(
+                                    [
+                                      { label: "抓取", onSelect: () => void clipExternalLinkToFolder(targetUrl) },
+                                      { label: "打开链接", onSelect: () => void openUrl(targetUrl) },
+                                      { label: "复制链接", onSelect: () => { void Clipboard.write({ text: targetUrl }); notify("已复制链接"); } },
+                                    ],
+                                    ev.pagePosition,
+                                  );
+                                }}
+                              >
                                 <View class="flex-row items-center gap-3.5">
                                   <If when={Boolean(lc().thumb)}>
                                     <Image
@@ -2383,6 +2515,8 @@ export function ArticleReader() {
                                           document={preparedLink.doc}
                                           selectable
                                           links="open"
+                                          contextMenu={articleContextMenu()}
+                                          onContextMenuSelect={handleTextContextMenu}
                                           onImagePress={({ image }) =>
                                             openDocumentImageLightbox(
                                               preparedLink.images,
@@ -2931,6 +3065,8 @@ export function ArticleReader() {
                                   onRegenerateVideo={(p) =>
                                     void runArticleVideoGen(p, "换一种全新创意重做讲解视频")
                                   }
+                                  onRedrawImage={handleRedrawArticleImage}
+                                  onImageToVideo={handleArticleImageToVideo}
                                   onImagePress={({ image }) =>
                                     openMarkdownImageLightbox(
                                       turn().content,
@@ -2982,19 +3118,23 @@ export function ArticleReader() {
                                   modelLabel={() => turn().model || "AI"}
                                   content={() => turn().content}
                                   drawing={() => aiDrawingTurnIdx() === idx()}
-                                  onDrawDiagram={() =>
+                                  imageRatio={() => articleImageGen.ratio()}
+                                  onDrawDiagram={(overrideRatio) =>
                                     void runArticleImageGen(
                                       buildDiagramPromptFromAnswer(turn().content, displayTitle()),
-                                      "将上面的回答画成知识图解",
-                                      idx()
+                                      overrideRatio
+                                        ? `按 ${overrideRatio} 将上面的回答画成知识图解`
+                                        : "将上面的回答画成知识图解",
+                                      idx(),
+                                      overrideRatio
                                     )
                                   }
                                   videoGenerating={() => articleVideoGen.busy()}
                                   suggestVideo={() => shouldSuggestVideoForAnswer(turn().content)}
                                   onGenerateVideo={() =>
                                     void runArticleVideoGen(
-                                      `请基于以下回答与原文内容制作一条通俗有洞见的讲解视频：\n${turn().content.slice(0, 1800)}`,
-                                      "将上面的回答生成讲解视频"
+                                      `请直接基于《${displayTitle()}》这篇文章的原文核心内容，制作一条通俗、有洞见的知识讲解短视频（聚焦原文主旨、关键论据与启发，不要只复述简短对话回复）。`,
+                                      "根据原文生成讲解视频"
                                     )
                                   }
                                 />
@@ -3010,27 +3150,18 @@ export function ArticleReader() {
                     </Each>
                   </If>
 
-                  {/* Live Streaming Assistant Reply or Image Generation Progress */}
-                  <If when={articleChatBusy() || aiImageBusy()}>
+                  {/* Live Streaming Assistant Reply */}
+                  <If when={articleChatBusy()}>
                     <If
                       when={Boolean(
-                        !aiImageBusy() &&
-                          articleChatStream() &&
+                        articleChatStream() &&
                           articleChatStream()?.articleId === activeArticle()?.id &&
                           (articleChatStream()?.text ?? "").length > 0
                       )}
                       else={
                         <AiThinkingPill
-                          label={() =>
-                            aiImageBusy()
-                              ? "正在调用生图模型绘制图解…"
-                              : "AI 正在结合全文思考…"
-                          }
-                          steps={() =>
-                            aiImageBusy()
-                              ? ["解析画图指令与比例", "调用已配置的生图模型渲染", "保存到本地并嵌入对话"]
-                              : ["读取当前文章上下文", "流式生成精读回答"]
-                          }
+                          label={() => "AI 正在结合全文思考…"}
+                          steps={() => ["读取当前文章上下文", "流式生成精读回答"]}
                         />
                       }
                     >
@@ -3068,6 +3199,21 @@ export function ArticleReader() {
                     </If>
                   </If>
 
+                  <If when={articleImageGen.busy()}>
+                    <ImageGenProgressBar
+                      message={() => articleImageGen.stageMessage()}
+                      aspectRatio={() => articleImageGen.currentJob()?.aspectRatio ?? articleImageGen.ratio()}
+                    />
+                  </If>
+
+                  <If when={Boolean(articleImageGen.failedJob())}>
+                    <ImageGenErrorCard
+                      message={() => articleImageGen.failedJob()?.error ?? "生图失败"}
+                      onRetry={() => void articleImageGen.retry()}
+                      onDismiss={() => articleImageGen.dismissError()}
+                    />
+                  </If>
+
                   <If when={articleVideoGen.busy()}>
                     <VideoGenProgressBar
                       message={() => articleVideoGen.stageMessage()}
@@ -3076,7 +3222,15 @@ export function ArticleReader() {
                     />
                   </If>
 
-                  <If when={!articleChatBusy() && !aiImageBusy() && !articleVideoGen.busy() && articleChat().length > 0}>
+                  <If when={Boolean(articleVideoGen.failedJob())}>
+                    <VideoGenErrorCard
+                      message={() => articleVideoGen.failedJob()?.error ?? "视频生成失败"}
+                      onRetry={() => void articleVideoGen.retry()}
+                      onDismiss={() => articleVideoGen.dismissError()}
+                    />
+                  </If>
+
+                  <If when={!articleChatBusy() && articleChat().length > 0}>
                     <AiFollowUpChips
                       suggestions={() => ["用通俗例子再讲一遍", "列出 3 个反方观点", "/视频 把本文核心洞见做成讲解短视频"]}
                       onPick={(p) => void submitAiQuestion(p)}
@@ -3100,15 +3254,18 @@ export function ArticleReader() {
 
                 {/* Unified ChatGPT / Qiaomu-agent Style Composer */}
                 <AiUnifiedComposer
+                  scope="article"
                   value={() => aiQuestion()}
                   onChange={(v) => aiQuestion.set(v)}
                   onSubmit={() => void submitAiQuestion()}
-                  placeholder={() => "就这篇文章提问，或输入 /画图、/视频 描述…"}
-                  busy={() => articleChatBusy() || aiImageBusy() || articleVideoGen.busy()}
+                  placeholder={() => "就这篇文章提问，或直接说「画一张 16:9 / 小红书图解」…"}
+                  busy={() => articleChatBusy()}
                   mode={() => aiChatMode()}
                   onModeChange={(m) => aiChatMode.set(m)}
-                  ratio={() => aiImageRatio()}
-                  onRatioChange={(r) => aiImageRatio.set(r)}
+                  ratio={() => articleImageGen.ratio()}
+                  onRatioChange={(r) => articleImageGen.setRatio(r)}
+                  imageStyle={() => articleImageGen.style()}
+                  onImageStyleChange={(s) => articleImageGen.setStyle(s)}
                   onToggleVideoConfig={() => articleVideoGen.popoverOpen.update((v) => !v)}
                   videoConfigOpen={() => articleVideoGen.popoverOpen()}
                   quickPrompts={() => ARTICLE_PROMPTS}

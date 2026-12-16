@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 原生播放器进度、词卡开关、study 的时间轴和队列。
- * [OUTPUT]: listeningSession 约束循环、跟读、查词暂停、定时停止和续播。
+ * [OUTPUT]: listeningSession 约束循环、跟读、查词自动暂停与关闭后 300ms 防抖续播、定时停止和队列续播。
  * [POS]: 仅由 MediaWorkspace 创建。切集清理句子状态，卸载取消延时播放。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -14,8 +14,12 @@ export function listeningSession(p:{
   card:()=>boolean;native:()=>boolean;stopReading:()=>void;
 }){
   let resume="",last=-1,stopped=-1,waiting=false,disposed=false;
+  let resumeTimer:ReturnType<typeof setTimeout>|undefined;
   const id=()=>activeEpisodeDetail()?.episode.id??"";
-  function cancel(){resume="";waiting=false;stopped=-1;}
+  function clearResumeTimer(){
+    if(resumeTimer!==undefined){clearTimeout(resumeTimer);resumeTimer=undefined;}
+  }
+  function cancel(){clearResumeTimer();resume="";waiting=false;stopped=-1;}
   function reset(){
     cancel();last=-1;
     loopLine.set(null);shadowMode.set(false);finding.set(false);editLine.set(null);pane.set(null);
@@ -34,12 +38,19 @@ export function listeningSession(p:{
   effect(()=>{
     const open=p.card();
     untracked(()=>{
+      clearResumeTimer();
       if(open){
         if(p.native()&&!p.paused()){p.toggle();resume=id();}
-      }else{
-        const restart=resume && resume===id() && p.paused() && p.native();
-        resume="";
-        if(restart)p.toggle();
+      }else if(resume){
+        // 仿 SubCast useSubCard：延时 300ms 恢复播放，连续点查下一个单词时不闪播。
+        const targetId=resume;
+        resumeTimer=setTimeout(()=>{
+          resumeTimer=undefined;
+          if(disposed||p.card())return;
+          const restart=resume===targetId && targetId===id() && p.paused() && p.native();
+          resume="";
+          if(restart)p.toggle();
+        },300);
       }
     });
   });

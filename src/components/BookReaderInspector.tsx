@@ -23,7 +23,7 @@ import {
 } from "../store/appStore";
 import { resolveFontFamily } from "../utils/fonts";
 import {
-  bookNotes, weReadStatus, bookQuickPrompts,
+  bookNotes, openBookReader, weReadStatus, bookQuickPrompts,
   saveQuickPromptsList,
 } from "../store/bookStore";
 import type {
@@ -39,7 +39,7 @@ import { AiStreamCaret } from "./AiChatEmptyIntro";
 import { AiArtifactMessage } from "./AiArtifactCard";
 import { useChatVideoGen } from "../utils/useChatVideoGen";
 import { detectVideoIntent, shouldSuggestVideoForAnswer } from "../utils/videoArtifacts";
-import { VideoGenPopover, VideoGenProgressBar } from "./VideoGenPopover";
+import { VideoGenErrorCard, VideoGenPopover, VideoGenProgressBar } from "./VideoGenPopover";
 import {
   buildMindMapPrompt,
   buildVisualArtifactPrompt,
@@ -54,12 +54,15 @@ import {
   buildDiagramPromptFromAnswer,
   extractAnswerSources,
   detectImageIntent,
-  enrichImagePromptWithContext,
   parseImageCommand,
   type AiComposerMode,
   type ImageAspectRatio,
 } from "./AiChatPrimitives";
 import { expandSlashQuickPrompt } from "../utils/quickPrompts";
+import { useChatImageGen } from "../utils/useChatImageGen";
+import type { AiImageArtifactData } from "../utils/imageArtifacts";
+import type { VideoAspectRatio } from "../utils/videoArtifacts";
+import { ImageGenErrorCard, ImageGenProgressBar } from "./AiImageArtifactCard";
 import { openMarkdownImageLightbox } from "../utils/articleImages";
 import {
   Bookmark,
@@ -142,8 +145,6 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
   const savedKeys = signal<Record<string, boolean>>({});
   const confirmDeleteChatId = signal<string | null>(null);
   const aiChatMode = signal<AiComposerMode>("ask");
-  const aiImageRatio = signal<ImageAspectRatio>("1:1");
-  const aiImageBusy = signal(false);
   const aiDrawingTurnIdx = signal<number | null>(null);
   const jumpedTurnIdx = signal<number | null>(null);
   const bookTurnRefs = new Map<number, ViewRef>();
@@ -152,13 +153,14 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
     if (jumpHighlightTimer) clearTimeout(jumpHighlightTimer);
   });
   const localBookImageTurns = signal<Array<{ bookId: string; role: "user" | "assistant"; content: string; model?: string; createdAt?: number }>>([]);
-  const bookVideoGen = useChatVideoGen();
+  const bookImageGen = useChatImageGen(() => `book:${props.book().id}`);
+  const bookVideoGen = useChatVideoGen(() => `book:${props.book().id}`);
 
   async function runBookVideoGen(promptText: string, displayUserLabel?: string) {
     const book = props.book();
     const cleanPrompt =
       promptText.trim() || `请将《${book.title}》核心洞见做成一条有创意的讲解短视频`;
-    if (bookVideoGen.busy() || aiImageBusy() || sending()) return;
+    if (bookVideoGen.busy()) return;
     localBookImageTurns.update((list) => [
       ...list,
       {
@@ -177,11 +179,15 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
     }
     const ctx = props.aiContext();
     await bookVideoGen.start({
+      targetKey: `book:${book.id}`,
       prompt: cleanPrompt,
       title: `${book.title}${props.currentChapter() ? ` · ${props.currentChapter()}` : ""}`,
       sourceText: (ctx?.text || "").slice(0, 12000),
       contentKind: "book",
       images,
+      onOpen: () => {
+        void openBookReader(book.id);
+      },
       onSuccess: (markdown, modelLabel) => {
         localBookImageTurns.update((list) => [
           ...list,
@@ -209,10 +215,17 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
     });
   }
 
-  async function runBookImageGen(promptText: string, displayUserLabel?: string, turnIdx?: number) {
-    if (!promptText.trim() || aiImageBusy() || sending()) return;
-    const bookId = props.book().id;
-    aiImageBusy.set(true);
+  async function runBookImageGen(
+    promptText: string,
+    displayUserLabel?: string,
+    turnIdx?: number,
+    overrideRatio?: ImageAspectRatio,
+    rawPrompt?: string
+  ) {
+    if (!promptText.trim() || bookImageGen.busy()) return;
+    if (overrideRatio) bookImageGen.setRatio(overrideRatio);
+    const book = props.book();
+    const bookId = book.id;
     if (turnIdx !== undefined) aiDrawingTurnIdx.set(turnIdx);
     localBookImageTurns.update((list) => [
       ...list,
@@ -220,44 +233,59 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
     ]);
     try {
       const ctx = props.aiContext();
-      const enrichedPrompt = enrichImagePromptWithContext(promptText, {
-        title: `${props.book().title}${props.currentChapter() ? ` · ${props.currentChapter()}` : ""}`,
+      await bookImageGen.start({
+        targetKey: `book:${bookId}`,
+        prompt: promptText,
+        rawPrompt: rawPrompt || promptText,
+        title: `${book.title}${props.currentChapter() ? ` · ${props.currentChapter()}` : ""}`,
         body: ctx?.text || "",
         kindLabel: "电子书",
-      });
-      const res = await sipApi.generateChatImage({
-        prompt: enrichedPrompt,
-        aspectRatio: aiImageRatio(),
-      });
-      const caption = res.revisedPrompt ? `\n\n${res.revisedPrompt}` : "";
-      localBookImageTurns.update((list) => [
-        ...list,
-        {
-          bookId,
-          role: "assistant",
-          content: `${res.markdown}${caption}`,
-          model: `${res.provider} · ${res.model} (${(res.elapsedMs / 1000).toFixed(1)}s)`,
-          createdAt: Date.now(),
+        aspectRatio: overrideRatio,
+        onOpen: () => {
+          void openBookReader(bookId);
         },
-      ]);
-      notify("图解已生成，点击图片可放大查看");
-    } catch (e) {
-      const msg = String(e).replace(/^Error:\s*/, "");
-      localBookImageTurns.update((list) => [
-        ...list,
-        {
-          bookId,
-          role: "assistant",
-          content: `生图失败：${msg}\n\n可在「设置 → AI 模型 → 按场景分配 → 对话生图与视觉图解」中配置生图模型。`,
-          model: "ImageGen",
-          createdAt: Date.now(),
+        onSuccess: (markdown, modelLabel) => {
+          localBookImageTurns.update((list) => [
+            ...list,
+            {
+              bookId,
+              role: "assistant",
+              content: markdown,
+              model: modelLabel,
+              createdAt: Date.now(),
+            },
+          ]);
         },
-      ]);
-      notify(`生图失败：${msg}`, "error");
+        onError: (errMd) => {
+          localBookImageTurns.update((list) => [
+            ...list,
+            {
+              bookId,
+              role: "assistant",
+              content: errMd,
+              model: "ImageGen",
+              createdAt: Date.now(),
+            },
+          ]);
+        },
+      });
     } finally {
-      aiImageBusy.set(false);
       aiDrawingTurnIdx.set(null);
     }
+  }
+
+  function handleRedrawBookImage(image: AiImageArtifactData, nextRatio: ImageAspectRatio) {
+    const basePrompt = image.rawPrompt || image.prompt || `《${props.book().title}》核心视觉图解`;
+    void runBookImageGen(basePrompt, `按 ${nextRatio} 重画图解`, undefined, nextRatio, basePrompt);
+  }
+
+  function handleBookImageToVideo(image: AiImageArtifactData) {
+    const vidRatio: VideoAspectRatio = image.aspectRatio === "4:3" ? "16:9" : image.aspectRatio;
+    bookVideoGen.updateOptions({ aspectRatio: vidRatio });
+    void runBookVideoGen(
+      image.rawPrompt || image.prompt || `请基于《${props.book().title}》生成一条知识讲解短视频`,
+      `按 ${vidRatio} 将图解延伸为讲解视频`
+    );
   }
 
   // ── TOC / Bookmarks / Search Sub-tabs ──────────────────────────────────────
@@ -342,15 +370,6 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
     });
   });
 
-  const slashFilter = computed(() => {
-    const d = draft();
-    if (!d.startsWith("/")) return null;
-    const needle = d.slice(1).trim().toLowerCase();
-    return bookQuickPrompts().filter(
-      (p) => !needle || p.name.toLowerCase().includes(needle) || p.prompt.toLowerCase().includes(needle)
-    );
-  });
-
   const chatMarkdownStyles = computed(() => {
     const cp = companionPrefs();
     const scheme = colorScheme();
@@ -423,7 +442,7 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
 
   async function sendQuestion(explicitPrompt?: string) {
     const rawQ = (explicitPrompt ?? draft()).trim();
-    if (!rawQ || sending() || aiImageBusy() || bookVideoGen.busy()) return;
+    if (!rawQ || sending()) return;
     const q = expandSlashQuickPrompt(rawQ, "book") ?? rawQ;
     const vidIntent = detectVideoIntent(q);
     if (aiChatMode() === "video" || vidIntent.mode === "direct") {
@@ -438,7 +457,7 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
       draft.set("");
       morePromptsOpen.set(false);
       const promptText = intent.mode === "direct" ? intent.prompt : (parseImageCommand(q) || q);
-      await runBookImageGen(promptText, q);
+      await runBookImageGen(promptText, q, undefined, undefined, q);
       return;
     }
     const reqBookId = props.book().id;
@@ -490,7 +509,10 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
           streamText.set("");
           await runBookImageGen(
             buildDiagramPromptFromAnswer(last.content, props.book().title),
-            "自动配图"
+            "自动配图",
+            undefined,
+            undefined,
+            q
           );
         }
       }
@@ -832,6 +854,8 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
                           onRegenerateVideo={(p) =>
                             void runBookVideoGen(p, "换一种全新创意重做讲解视频")
                           }
+                          onRedrawImage={handleRedrawBookImage}
+                          onImageToVideo={handleBookImageToVideo}
                           onImagePress={({ image }) =>
                             openMarkdownImageLightbox(turn().content, image.src)
                           }
@@ -855,19 +879,23 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
                         }
                         content={() => turn().content}
                         drawing={() => aiDrawingTurnIdx() === idx()}
-                        onDrawDiagram={() =>
+                        imageRatio={() => bookImageGen.ratio()}
+                        onDrawDiagram={(overrideRatio) =>
                           void runBookImageGen(
                             buildDiagramPromptFromAnswer(turn().content, props.book().title),
-                            "将上面的回答画成知识图解",
-                            idx()
+                            overrideRatio
+                              ? `按 ${overrideRatio} 将上面的回答画成知识图解`
+                              : "将上面的回答画成知识图解",
+                            idx(),
+                            overrideRatio
                           )
                         }
                         videoGenerating={() => bookVideoGen.busy()}
                         suggestVideo={() => shouldSuggestVideoForAnswer(turn().content)}
                         onGenerateVideo={() =>
                           void runBookVideoGen(
-                            `请基于以下读书问答与书中内容制作一条有洞见的讲解视频：\n${turn().content.slice(0, 1800)}`,
-                            "将上面的回答生成讲解视频"
+                            `请直接基于《${props.book().title}》当前章节的原文核心内容，制作一条通俗、有洞见的知识讲解短视频（聚焦书中核心概念与论证，不要只复述简短对话回复）。`,
+                            "根据本章原文生成讲解视频"
                           )
                         }
                         onSaveNote={() =>
@@ -900,10 +928,13 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
                     when={imgTurn().role === "user"}
                     else={
                       <View class="gap-1.5">
-                        <TextView
-                          markdown={imgTurn().content}
-                          selectable
-                          links="open"
+                        <AiArtifactMessage
+                          markdown={() => imgTurn().content}
+                          onRegenerateVideo={(p) =>
+                            void runBookVideoGen(p, "换一种全新创意重做讲解视频")
+                          }
+                          onRedrawImage={handleRedrawBookImage}
+                          onImageToVideo={handleBookImageToVideo}
                           onImagePress={({ image }) =>
                             openMarkdownImageLightbox(imgTurn().content, image.src)
                           }
@@ -925,21 +956,13 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
               )}
             </Each>
 
-            <If when={sending() || aiImageBusy()}>
+            <If when={sending()}>
               <If
-                when={!aiImageBusy() && streamText().length > 0}
+                when={streamText().length > 0}
                 else={
                   <AiThinkingPill
-                    label={() =>
-                      aiImageBusy()
-                        ? "正在调用生图模型绘制图解…"
-                        : "AI 正在结合书中语境思考…"
-                    }
-                    steps={() =>
-                      aiImageBusy()
-                        ? ["解析画图指令与比例", "调用已配置的生图模型渲染", "保存到本地并嵌入对话"]
-                        : ["读取当前章节与选中段落", "流式生成伴读回答"]
-                    }
+                    label={() => "AI 正在结合书中语境思考…"}
+                    steps={() => ["读取当前章节与选中段落", "流式生成伴读回答"]}
                   />
                 }
               >
@@ -955,7 +978,7 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
               </If>
             </If>
 
-            <If when={!sending() && !aiImageBusy() && (activeSession()?.turns?.length ?? 0) > 0}>
+            <If when={!sending() && (activeSession()?.turns?.length ?? 0) > 0}>
               <AiFollowUpChips
                 suggestions={() => ["用现实案例类比解释", "本章有哪些反直觉观点？", "/画图 把这一章核心概念画成结构图解"]}
                 onPick={(p) => void sendQuestion(p)}
@@ -1040,13 +1063,14 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
             </View>
           </View>
 
-          {/* More Prompts Popover or Slash-Command Menu */}
-          <If when={morePromptsOpen() || (slashFilter() !== null && slashFilter()!.length > 0)}>
+          {/* More Prompts Popover */}
+          <If when={morePromptsOpen()}>
             <View class="mx-3 mb-2 rounded-xl border border-border bg-card p-1.5 gap-0.5 shadow-lg">
-              <Each of={slashFilter() ?? bookQuickPrompts().slice(3)}>
+              <Each of={bookQuickPrompts().slice(3)}>
                 {(qp) => (
                   <View
                     onPress={() => {
+                      morePromptsOpen.set(false);
                       draft.set("");
                       void sendQuestion(qp().prompt);
                     }}
@@ -1062,12 +1086,41 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
             </View>
           </If>
 
+          <If when={bookImageGen.busy()}>
+            <View class="px-3">
+              <ImageGenProgressBar
+                message={() => bookImageGen.stageMessage()}
+                aspectRatio={() => bookImageGen.currentJob()?.aspectRatio ?? bookImageGen.ratio()}
+              />
+            </View>
+          </If>
+
+          <If when={Boolean(bookImageGen.failedJob())}>
+            <View class="px-3">
+              <ImageGenErrorCard
+                message={() => bookImageGen.failedJob()?.error ?? "生图失败"}
+                onRetry={() => void bookImageGen.retry()}
+                onDismiss={() => bookImageGen.dismissError()}
+              />
+            </View>
+          </If>
+
           <If when={bookVideoGen.busy()}>
             <View class="px-3">
               <VideoGenProgressBar
                 message={() => bookVideoGen.stageMessage()}
                 progress={() => bookVideoGen.progress()}
                 onCancel={() => void bookVideoGen.cancel()}
+              />
+            </View>
+          </If>
+
+          <If when={Boolean(bookVideoGen.failedJob())}>
+            <View class="px-3">
+              <VideoGenErrorCard
+                message={() => bookVideoGen.failedJob()?.error ?? "视频生成失败"}
+                onRetry={() => void bookVideoGen.retry()}
+                onDismiss={() => bookVideoGen.dismissError()}
               />
             </View>
           </If>
@@ -1088,15 +1141,18 @@ export function BookReaderInspector(props: BookReaderInspectorProps) {
 
           {/* Unified ChatGPT / Qiaomu-agent Style Composer */}
           <AiUnifiedComposer
+            scope="book"
             value={() => draft()}
             onChange={(v) => onDraftChange(v)}
             onSubmit={() => void sendQuestion()}
-            placeholder={() => "围绕本书提问，或输入 /画图、/视频 描述…"}
-            busy={() => sending() || aiImageBusy() || bookVideoGen.busy()}
+            placeholder={() => "围绕本书提问，或直接说「画一张 16:9 / 小红书图解」…"}
+            busy={() => sending()}
             mode={() => aiChatMode()}
             onModeChange={(m) => aiChatMode.set(m)}
-            ratio={() => aiImageRatio()}
-            onRatioChange={(r) => aiImageRatio.set(r)}
+            ratio={() => bookImageGen.ratio()}
+            onRatioChange={(r) => bookImageGen.setRatio(r)}
+            imageStyle={() => bookImageGen.style()}
+            onImageStyleChange={(s) => bookImageGen.setStyle(s)}
             onToggleVideoConfig={() => bookVideoGen.popoverOpen.update((v) => !v)}
             videoConfigOpen={() => bookVideoGen.popoverOpen()}
             quickPrompts={() =>

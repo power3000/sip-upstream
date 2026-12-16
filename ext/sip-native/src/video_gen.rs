@@ -422,6 +422,10 @@ fn prepare_local_font(work_dir: &Path) -> bool {
 async fn run_video_llm(
     state: &SipState,
     resolved: &settings::ResolvedProvider,
+    job_id: &str,
+    stage_name: &str,
+    stage_label: &str,
+    progress_range: (f64, f64),
     req_id: &str,
     system: &str,
     user: &str,
@@ -433,33 +437,92 @@ async fn run_video_llm(
         return Err(anyhow!("已取消视频生成"));
     }
     let is_cli = resolved.provider.protocol == "cli";
-    let timeout_secs: u64 = if is_cli { 180 } else { 110 };
+    // Streaming idle timeout: never kill a model that is actively streaming tokens.
+    let first_token_timeout_secs: u64 = if is_cli { 180 } else { 150 };
+    let idle_timeout_secs: u64 = if is_cli { 120 } else { 90 };
+    let max_total_secs: u64 = 600;
+
+    // Cap extreme reasoning efforts (xhigh/max/persistent) to medium for high-throughput script/HTML synthesis
+    let mut effective_provider = resolved.provider.clone();
+    if let Some(ref eff) = effective_provider.effort {
+        if matches!(
+            eff.trim().to_ascii_lowercase().as_str(),
+            "xhigh" | "max" | "persistent"
+        ) {
+            effective_provider.effort = Some("medium".to_string());
+        }
+    }
+
     let msgs = [llm::Message {
         role: "user".to_string(),
         content: user.to_string(),
     }];
     let sink = state.stream_sink(Some(req_id));
     let subcast_ctx = Arc::clone(&state.subcast);
+    let streams_ref = Arc::clone(&state.streams);
     let rid = req_id.to_string();
+    let jid = job_id.to_string();
+    let stg = stage_name.to_string();
+    let lbl = stage_label.to_string();
     let cancel_watch = Arc::clone(cancel);
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_watch = Arc::clone(&timed_out);
+    let expected_chars = ((max_tokens as f64) * 2.2).max(1200.0);
+
     let watchdog = tokio::spawn(async move {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(timeout_secs) {
+        let started = Instant::now();
+        let mut last_activity = Instant::now();
+        let mut last_bytes: usize = 0;
+        let mut last_reported_chars: usize = 0;
+        while started.elapsed() < Duration::from_secs(max_total_secs) {
             if cancel_watch.load(Ordering::Relaxed) {
                 subcast_ctx.cancel(&rid);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let (cur_bytes, cur_chars) = {
+                let guard = streams_ref.lock();
+                guard
+                    .get(&rid)
+                    .map(|s| (s.len(), s.chars().count()))
+                    .unwrap_or((0, 0))
+            };
+            if cur_bytes > last_bytes {
+                last_bytes = cur_bytes;
+                last_activity = Instant::now();
+                if cur_chars >= last_reported_chars + 120 || (last_reported_chars == 0 && cur_chars > 0) {
+                    last_reported_chars = cur_chars;
+                    let ratio = (cur_chars as f64 / expected_chars).clamp(0.0, 0.94);
+                    let prog = progress_range.0 + (progress_range.1 - progress_range.0) * ratio;
+                    let count_str = if cur_chars >= 1000 {
+                        format!("{:.1}k 字", cur_chars as f64 / 1000.0)
+                    } else {
+                        format!("{cur_chars} 字")
+                    };
+                    update_job(&jid, &stg, &format!("{lbl}（已生成 {count_str}）…"), prog);
+                }
+            }
+            let limit = if last_bytes == 0 {
+                first_token_timeout_secs
+            } else {
+                idle_timeout_secs
+            };
+            if last_activity.elapsed() >= Duration::from_secs(limit) {
+                timed_out_watch.store(true, Ordering::Relaxed);
+                subcast_ctx.cancel(&rid);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
         }
+        timed_out_watch.store(true, Ordering::Relaxed);
         subcast_ctx.cancel(&rid);
     });
 
     let res = tokio::time::timeout(
-        Duration::from_secs(timeout_secs + 5),
+        Duration::from_secs(max_total_secs + 10),
         ops::llm_chat(
             &state.subcast,
             req_id,
-            &resolved.provider,
+            &effective_provider,
             system,
             &msgs,
             Some(max_tokens),
@@ -470,14 +533,22 @@ async fn run_video_llm(
     )
     .await;
     watchdog.abort();
+    state.streams.lock().remove(req_id);
 
     if cancel.load(Ordering::Relaxed) {
         return Err(anyhow!("已取消视频生成"));
     }
+    if timed_out.load(Ordering::Relaxed) {
+        return Err(anyhow!(
+            "模型长时间无新输出（空闲超时），建议稍后重试或切换响应更快的模型"
+        ));
+    }
     match res {
         Ok(Ok(text)) => Ok(text),
         Ok(Err(e)) => Err(anyhow!("模型调用失败：{e}")),
-        Err(_) => Err(anyhow!("模型生成超时（>{timeout_secs}s）")),
+        Err(_) => Err(anyhow!(
+            "模型生成耗时超过上限（>{max_total_secs}s），建议切换更快的模型后重试"
+        )),
     }
 }
 
@@ -1055,6 +1126,10 @@ async fn run_video_pipeline(
     let dir_raw = run_video_llm(
         state,
         &resolved,
+        job_id,
+        "director",
+        "正在构思视频分镜与解说脚本",
+        (0.10, 0.27),
         &format!("video-director:{job_id}"),
         &dir_system,
         &dir_user,
@@ -1114,9 +1189,14 @@ async fn run_video_pipeline(
         bilingual,
         has_wenkai,
     );
-    let stage_raw = run_video_llm(
+    let stage_label = format!("正在编写「{}」动态舞台代码", plan.archetype);
+    let stage_raw = match run_video_llm(
         state,
         &resolved,
+        job_id,
+        "stage",
+        &stage_label,
+        (0.38, 0.62),
         &format!("video-stage:{job_id}"),
         &stage_system,
         &stage_user,
@@ -1124,7 +1204,19 @@ async fn run_video_pipeline(
         false,
         &cancel,
     )
-    .await?;
+    .await
+    {
+        Ok(raw) => raw,
+        Err(e) if !cancel.load(Ordering::Relaxed) => {
+            let note = format!("定制舞台超时/中断，已自动切用内置高清动态模板完成渲染（{e}）");
+            warning = Some(match warning {
+                Some(prev) => format!("{prev}；{note}"),
+                None => note,
+            });
+            String::new()
+        }
+        Err(e) => return Err(e),
+    };
 
     let raw_html = extract_html_document(&stage_raw)
         .unwrap_or_else(|| build_fallback_stage_html(&plan, &assets, width, height));

@@ -92,6 +92,26 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
         "/media/shadow/open-mic-settings" => crate::shadow_rpc::open_mic_settings(),
         "/export/pdf" => state.rt.block_on(crate::pdf_export::export_pdf_to_downloads(&payload))?,
         "/tasks" => json!({ "tasks": crate::transcription::tasks(&state) }),
+        "/activity/history" => {
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100) as usize;
+            crate::activity_history::list_history(&state, limit)?
+        }
+        "/activity/upsert" => crate::activity_history::upsert_from_payload(&state, &payload)?,
+        "/activity/clear-completed" => crate::activity_history::clear_completed(&state)?,
+        "/activity/rescan" => {
+            let limit = payload
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100) as usize;
+            crate::activity_history::rescan_disk_artifacts(&state, limit)?
+        }
+        "/activity/open-outputs" => {
+            let kind = payload.get("kind").and_then(Value::as_str);
+            crate::activity_history::open_outputs_dir(&state, kind)?
+        }
         "/media/transcription/restore" => {
             let raw_id = payload["id"].as_str().ok_or_else(|| anyhow!("请先打开节目"))?;
             let id = media::resolve_episode_id(&state, raw_id)?;
@@ -365,12 +385,16 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             })
         }
         "/obsidian/source/update" => {
-            let prefs = serde_json::from_value(payload.clone())?;
-            let db = state.rss_db.lock();
-            db.update_folder_preferences(&prefs)?;
-            let sources = db.list_obsidian_sources()?;
-            drop(db);
+            let prefs: crate::obsidian_db::FolderPreferences = serde_json::from_value(payload.clone())?;
+            let path_changed = {
+                let db = state.rss_db.lock();
+                db.update_folder_preferences(&prefs)?
+            };
+            if path_changed {
+                let _ = obsidian_source::scan_obsidian_source(&state, &prefs.id);
+            }
             obsidian_source::start_or_refresh_watcher(std::sync::Arc::clone(&state));
+            let sources = state.rss_db.lock().list_obsidian_sources()?;
             json!({ "sources": sources })
         }
         "/obsidian/source/group" => {
@@ -483,6 +507,30 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             obsidian_source::export_to_obsidian_vault(&state, target_dir, query_dsl, mode)?
         }
         "/obsidian/revision" => json!({ "revision": obsidian_source::current_vault_revision() }),
+        // ── 外部链接抓取为本地图文 Markdown（Obsidian Web Clipper 体验）──
+        "/clip/folder/get" => {
+            let (dir, is_default) = crate::web_clipper::resolve_clip_folder(&state);
+            json!({
+                "folderPath": dir.to_string_lossy(),
+                "isDefault": is_default,
+            })
+        }
+        "/clip/folder/set" => {
+            let folder_path = payload
+                .get("folderPath")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            crate::web_clipper::set_clip_folder(&state, folder_path)?
+        }
+        "/clip/url-to-folder" => {
+            let url = payload
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少链接 url"))?;
+            state
+                .rt
+                .block_on(crate::web_clipper::clip_url_to_local_folder(&state, url))?
+        }
         // ── WeRead Dual-Track Sync (Official Agent API + Pluggable Local CLI) ──
         "/weread/mode" => crate::weread_policy::set(&state, &payload)?,
         "/weread/status" => weread_sync::get_weread_status(&state)?,
@@ -1292,6 +1340,10 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
             let provider_id = payload.get("providerId").and_then(Value::as_str);
             let model = payload.get("model").and_then(Value::as_str);
             let stream_key = payload.get("streamKey").and_then(Value::as_str);
+            let allow_notes_fallback = payload
+                .get("allowNotesFallback")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             state.rt.block_on(media::ask_episode(
                 &state,
                 id,
@@ -1300,6 +1352,7 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
                 provider_id,
                 model,
                 stream_key,
+                allow_notes_fallback,
             ))?
         }
         "/media/favorite" => {
@@ -1440,6 +1493,30 @@ pub fn dispatch(route: &str, body: &str) -> Result<String> {
         }
         "/vocab/export/anki" => state.rt.block_on(knowledge::export_vocab_anki(&state))?,
         "/vocab/export/csv" => knowledge::export_vocab_csv(&state)?,
+
+        // ── English Study Engine (Offline Difficult Words, Known Words, Sentence Analysis, Word Tips) ──
+        "/study/scan-words" => crate::english_study::scan_difficult_words(&state, &payload)?,
+        "/study/known-words" => crate::english_study::list_known_words(&state)?,
+        "/study/known-words/add" => {
+            let word = payload
+                .get("word")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少单词"))?;
+            crate::english_study::add_known_word(&state, word)?
+        }
+        "/study/known-words/remove" => {
+            let word = payload
+                .get("word")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少单词"))?;
+            crate::english_study::remove_known_word(&state, word)?
+        }
+        "/study/analyze-sentence" => state
+            .rt
+            .block_on(crate::english_study::analyze_sentence(&state, &payload))?,
+        "/study/word-tips" => state
+            .rt
+            .block_on(crate::english_study::word_memory_tips(&state, &payload))?,
 
         // ── Unified Settings, Local Agents, TTS Preview & Network Check ──────
         "/settings/get" => media::get_unified_settings(&state)?,

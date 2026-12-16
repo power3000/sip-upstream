@@ -141,15 +141,15 @@ test("Sip (细品) E2E 2: SubCast Underline Tabs, Aa In-Video Bilingual Overlay,
     await app.press("text:全屏");
     await app.waitFor("text:退出全屏");
     await app.press("text:退出全屏");
-    await app.waitFor("text:导读");
+    await app.waitFor("label:导读");
   }
 
   // Switch companion tabs smoothly and test inline Model/Local-Agent switcher inside Q&A
-  await app.press("text:导读");
-  await app.press("text:问答");
+  await app.press("label:导读");
+  await app.press("label:问答");
   await app.waitFor("id:ai-composer-send");
-  if (app.shows("text:字幕")) {
-    await app.press("text:字幕");
+  if (app.shows("label:字幕")) {
+    await app.press("label:字幕");
   }
 
   // Open standalone full-page Settings Center via Cmd+, and verify all redesigned concise sections

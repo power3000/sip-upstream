@@ -1,0 +1,381 @@
+/**
+ * [INPUT]: depends on readability::{fetch_and_extract_article, build_obsidian_clipper_markdown, ExtractedArticle}, obsidian_source, obsidian_db::ObsidianSource, state::SipState, reqwest, regex, sha2, dirs, serde_json
+ * [OUTPUT]: exports resolve_clip_folder, set_clip_folder, and clip_url_to_local_folder (saves Obsidian Web Clipper-style Markdown with localized images and auto-mounts the folder as an Obsidian local source)
+ * [POS]: Local-first web clipper engine in ext/sip-native powering right-click "抓取" on external links across all articles and configurable clip folder storage in Settings
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+use crate::obsidian_db::ObsidianSource;
+use crate::obsidian_source;
+use crate::readability::{build_obsidian_clipper_markdown, fetch_and_extract_article};
+use crate::state::SipState;
+use anyhow::{anyhow, Result};
+use once_cell::sync::Lazy;
+use regex::Regex;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const DESKTOP_SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
+const MAX_CLIP_IMAGES: usize = 30;
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+pub fn default_clip_folder() -> PathBuf {
+    dirs::document_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Sip Clippings")
+}
+
+pub fn resolve_clip_folder(state: &SipState) -> (PathBuf, bool) {
+    let custom = state
+        .rss_db
+        .lock()
+        .get_sip_settings()
+        .clip_folder_path
+        .trim()
+        .to_string();
+    if !custom.is_empty() {
+        (PathBuf::from(custom), false)
+    } else {
+        (default_clip_folder(), true)
+    }
+}
+
+fn short_hash(input: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    let hex_str = hex::encode(h.finalize());
+    hex_str.chars().take(8).collect()
+}
+
+fn sanitize_filename(title: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in title.trim().chars() {
+        let forbidden = matches!(
+            ch,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t' | '#' | '[' | ']'
+        );
+        if forbidden || ch.is_control() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim().trim_matches('.').trim().to_string();
+    if trimmed.is_empty() {
+        "Untitled Clip".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn guess_image_ext(url: &str, content_type: Option<&str>) -> &'static str {
+    if let Some(ct) = content_type {
+        let low = ct.to_ascii_lowercase();
+        if low.contains("png") {
+            return "png";
+        }
+        if low.contains("webp") {
+            return "webp";
+        }
+        if low.contains("gif") {
+            return "gif";
+        }
+        if low.contains("avif") {
+            return "avif";
+        }
+        if low.contains("svg") {
+            return "svg";
+        }
+        if low.contains("jpeg") || low.contains("jpg") {
+            return "jpg";
+        }
+    }
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".png") || url.contains("wx_fmt=png") {
+        "png"
+    } else if path.ends_with(".webp") || url.contains("wx_fmt=webp") {
+        "webp"
+    } else if path.ends_with(".gif") || url.contains("wx_fmt=gif") {
+        "gif"
+    } else if path.ends_with(".avif") {
+        "avif"
+    } else if path.ends_with(".svg") {
+        "svg"
+    } else {
+        "jpg"
+    }
+}
+
+/// Downloads remote Markdown images into `<clip_dir>/assets/<asset_slug>/` and rewrites links to relative paths.
+async fn localize_markdown_images(
+    state: &SipState,
+    md: &str,
+    referer_url: &str,
+    clip_dir: &Path,
+    asset_slug: &str,
+) -> (String, usize) {
+    static MD_IMG_RE: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r"!\[([^\]]*)\]\((https?://[^)\s]+)(?:\s+[^)]*)?\)").unwrap());
+
+    let mut unique_urls: Vec<String> = Vec::new();
+    for cap in MD_IMG_RE.captures_iter(md) {
+        if let Some(u) = cap.get(2).map(|m| m.as_str().trim().to_string()) {
+            if !unique_urls.contains(&u) {
+                unique_urls.push(u);
+                if unique_urls.len() >= MAX_CLIP_IMAGES {
+                    break;
+                }
+            }
+        }
+    }
+
+    if unique_urls.is_empty() {
+        return (md.to_string(), 0);
+    }
+
+    let asset_dir = clip_dir.join("assets").join(asset_slug);
+    let mut url_to_rel: HashMap<String, String> = HashMap::new();
+    let mut saved_count = 0usize;
+
+    for (idx, img_url) in unique_urls.into_iter().enumerate() {
+        let req = state
+            .http()
+            .get(&img_url)
+            .header("User-Agent", DESKTOP_SAFARI_UA)
+            .header("Referer", referer_url);
+        let Ok(resp) = req.send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        if let Some(ref c) = ct {
+            let low = c.to_ascii_lowercase();
+            if low.contains("text/html") || low.contains("application/json") {
+                continue;
+            }
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+            continue;
+        }
+        if std::fs::create_dir_all(&asset_dir).is_err() {
+            continue;
+        }
+        let ext = guess_image_ext(&img_url, ct.as_deref());
+        let fname = format!("img-{:02}.{ext}", idx + 1);
+        let disk_path = asset_dir.join(&fname);
+        if std::fs::write(&disk_path, &bytes).is_ok() {
+            let rel = format!("assets/{asset_slug}/{fname}");
+            url_to_rel.insert(img_url, rel);
+            saved_count += 1;
+        }
+    }
+
+    if url_to_rel.is_empty() {
+        return (md.to_string(), 0);
+    }
+
+    let rewritten = MD_IMG_RE
+        .replace_all(md, |caps: &regex::Captures| {
+            let alt = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let orig_url = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+            if let Some(rel) = url_to_rel.get(orig_url) {
+                format!("![{alt}]({rel})")
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .into_owned();
+
+    (rewritten, saved_count)
+}
+
+/// Ensures `clip_dir` is mounted (directly or via a recursive parent) as an Obsidian local folder source.
+pub fn ensure_clip_folder_mounted(
+    state: &Arc<SipState>,
+    clip_dir: &Path,
+    is_default: bool,
+) -> Result<ObsidianSource> {
+    std::fs::create_dir_all(clip_dir)?;
+    let canon = std::fs::canonicalize(clip_dir).unwrap_or_else(|_| clip_dir.to_path_buf());
+    let canon_str = canon.to_string_lossy().to_string();
+
+    let existing_sources = state.rss_db.lock().list_obsidian_sources()?;
+    for src in &existing_sources {
+        let src_path = Path::new(&src.folder_path);
+        if canon == src_path || (src.recursive && canon.starts_with(src_path)) {
+            return Ok(src.clone());
+        }
+    }
+
+    let vault_root = obsidian_source::detect_vault_root(&canon);
+    let display_name = if is_default {
+        "网页剪藏".to_string()
+    } else {
+        canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("网页剪藏")
+            .to_string()
+    };
+
+    let source = state.rss_db.lock().upsert_obsidian_source(
+        &display_name,
+        &canon_str,
+        &vault_root,
+        true,
+        "managed_block",
+    )?;
+    obsidian_source::start_or_refresh_watcher(Arc::clone(state));
+    Ok(source)
+}
+
+/// Updates `clip_folder_path` in settings, creates the folder if needed, and mounts it as a readable local folder.
+pub fn set_clip_folder(state: &Arc<SipState>, folder_path: &str) -> Result<Value> {
+    let trimmed = folder_path.trim().trim_end_matches('/');
+    let (target_dir, is_default) = if trimmed.is_empty() {
+        (default_clip_folder(), true)
+    } else {
+        (PathBuf::from(trimmed), false)
+    };
+    std::fs::create_dir_all(&target_dir)?;
+    let canon = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
+    let canon_str = canon.to_string_lossy().to_string();
+
+    {
+        let db = state.rss_db.lock();
+        let mut settings = db.get_sip_settings();
+        settings.clip_folder_path = if is_default {
+            String::new()
+        } else {
+            canon_str.clone()
+        };
+        db.save_sip_settings(&settings)?;
+    }
+
+    let source = ensure_clip_folder_mounted(state, &canon, is_default)?;
+    let _ = obsidian_source::scan_obsidian_source(state, &source.id);
+    let sources = state.rss_db.lock().list_obsidian_sources()?;
+
+    Ok(json!({
+        "folderPath": canon_str,
+        "isDefault": is_default,
+        "source": source,
+        "sources": sources,
+    }))
+}
+
+/// Fetches an external URL, extracts rich Markdown with Obsidian Web Clipper frontmatter,
+/// downloads images locally, writes `<title>.md` into the configured clip folder,
+/// and scans it into the mounted local folder source so it is immediately readable in Sip.
+pub async fn clip_url_to_local_folder(state: &Arc<SipState>, url: &str) -> Result<Value> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(anyhow!("仅支持抓取 http:// 或 https:// 外部链接"));
+    }
+
+    let extracted = fetch_and_extract_article(state, trimmed, true).await?;
+    let (clip_dir, is_default) = resolve_clip_folder(state);
+    std::fs::create_dir_all(&clip_dir)?;
+
+    let clean_title = sanitize_filename(&extracted.title);
+    let url_hash = short_hash(&extracted.url);
+
+    // Avoid overwriting a different article that happens to share the same title
+    let candidate = clip_dir.join(format!("{clean_title}.md"));
+    let md_path = if candidate.exists() {
+        let same_source = std::fs::read_to_string(&candidate)
+            .map(|c| c.contains(&extracted.url))
+            .unwrap_or(false);
+        if same_source {
+            candidate
+        } else {
+            clip_dir.join(format!("{clean_title} ({url_hash}).md"))
+        }
+    } else {
+        candidate
+    };
+
+    // Prepend lead image if body markdown has no images at all
+    let mut body_md = extracted.content_markdown.clone();
+    if !body_md.contains("![") {
+        if let Some(ref cover) = extracted.lead_image {
+            if cover.starts_with("http://") || cover.starts_with("https://") {
+                body_md = format!("![]({cover})\n\n{body_md}");
+            }
+        }
+    }
+
+    let asset_slug = format!("clip-{url_hash}");
+    let (localized_md, image_count) =
+        localize_markdown_images(state, &body_md, &extracted.url, &clip_dir, &asset_slug).await;
+
+    let final_md = build_obsidian_clipper_markdown(&extracted, &localized_md, &["clippings"]);
+    std::fs::write(&md_path, final_md.as_bytes())?;
+
+    let source = ensure_clip_folder_mounted(state, &clip_dir, is_default)?;
+    let _ = obsidian_source::scan_obsidian_source(state, &source.id)?;
+
+    let canon_md = std::fs::canonicalize(&md_path)
+        .unwrap_or_else(|_| md_path.clone())
+        .to_string_lossy()
+        .to_string();
+
+    let clipped_article = {
+        let db = state.rss_db.lock();
+        let articles = db.list_articles(
+            Some("obsidian"),
+            Some(&source.id),
+            None,
+            None,
+            false,
+            false,
+            None,
+            500,
+        )?;
+        articles
+            .into_iter()
+            .find(|a| a.local_path.as_deref() == Some(canon_md.as_str()) || a.link == extracted.url)
+    };
+    let sources = state.rss_db.lock().list_obsidian_sources()?;
+
+    Ok(json!({
+        "ok": true,
+        "title": extracted.title,
+        "url": extracted.url,
+        "engine": extracted.engine,
+        "filePath": canon_md,
+        "folderPath": clip_dir.to_string_lossy(),
+        "imageCount": image_count,
+        "source": source,
+        "sources": sources,
+        "article": clipped_article,
+    }))
+}

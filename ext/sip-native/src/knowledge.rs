@@ -257,7 +257,7 @@ fn open_sqlite_dict_at(data_dir: &Path) -> Option<Mutex<Connection>> {
     Some(Mutex::new(conn))
 }
 
-fn sqlite_dict(data_dir: &Path) -> Option<&'static Mutex<Connection>> {
+pub(crate) fn sqlite_dict(data_dir: &Path) -> Option<&'static Mutex<Connection>> {
     static SQLITE_DICT: OnceLock<Mutex<Connection>> = OnceLock::new();
     if let Some(conn) = SQLITE_DICT.get() {
         return Some(conn);
@@ -278,7 +278,7 @@ fn normalize_lookup_token(token: &str) -> String {
     w
 }
 
-fn lookup_sqlite_conn(conn: &Connection, token: &str) -> Option<vocab::DictEntry> {
+pub(crate) fn lookup_sqlite_conn(conn: &Connection, token: &str) -> Option<vocab::DictEntry> {
     let w = normalize_lookup_token(token);
     if w.is_empty() {
         return None;

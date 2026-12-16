@@ -621,7 +621,7 @@ export function Sidebar() {
                 />
               }
             >
-              <SipSpinner size={13} />
+              <SipSpinner size={13} color={SIP_ACCENT.mark} trackColor="rgba(233, 111, 26, 0.22)" />
             </If>
             <If when={failedActivityCount() > 0 && runningActivityCount() === 0}>
               <View class="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-red-500" />

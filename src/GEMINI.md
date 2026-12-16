@@ -13,6 +13,7 @@ utils/fonts.ts: 统一管理 5 套中文字体（含按需缓存）、英文字�
 utils/tokens.ts: 导出五套四字界面主题 `SIP_THEMES`（默认「霜银琥珀」）、`applySipAppearance`（动态切换主题与浅色/深色/跟随系统）、响应式 `SIP_ACCENT` 与 `activeThemePalette`。Unified macOS layout geometry tokens (`TITLEBAR_SAFE_H: 36`, `TOP_BAR_H: 48`, `TRAFFIC_LIGHT_SAFE_LEFT: 84`, `COLLAPSED_RAIL_W: 80`, `TOOLBAR_BTN_H: 28`) and `NSVisualEffectView` vibrancy presets (`SIP_BACKDROP`).
 utils/sidebarOrder.ts: 纯排序与侧栏拖拽命中计算模块，提供四维排序（`manual`/`unread`/`name`/`recent`）、分组与跨模态订阅成员桶排序、以及同组重排/跨组移入/移出分组的 `resolveSidebarDrop` 解析。
 utils/textHighlights.ts: Pure TextViewDocument AST injector that paints saved user highlights directly inside article paragraphs with 4 palette colors and strips raw color tags for note cards.
+utils/difficultWords.ts: 100% 离线难词与生词本回显 AST 注入器（`applyDifficultWordsToDocument`）及 8 级英文水平配置（`ENGLISH_LEVEL_OPTIONS`）与 `knownWordsTick` 刷新信号，始终在用户手动划线之后注入以避免覆盖。
 utils/subtitleText.ts: 中文词边界（`Intl.Segmenter`）均衡折行与字幕标点清理（`tidyLine`、`splitCjk`、`pairBySentence`）。
 utils/subtitlePieces.ts: 词级时间推进（`segmentProgress`）、字幕分片（`pieceAt`）、中文双行均衡折行（`wrapCjkLines`）、并发云转写空洞检测（`isLiveGap`）及直播/首映未开播识别（`isUpcomingOrLiveError`）。
 utils/subtitleColors.ts: 视频双语字幕颜色色板、三套观影场景预设（经典白/学英语/影院黄）与对比度校验。
@@ -25,6 +26,8 @@ utils/scrollFollowIntent.ts: 程序滚动保护窗与垂直滚轮/拖拽意图�
 utils/auxiliaryModelHealth.ts: 后台轻量 AI 任务健康监控与熔断冷却器（区分配置错误立即熔断与运行时滑窗 3 次提醒/5 次 60s 冷却/单次成功清零，并提供 `resolveLightestEffort` 轻量思考档降级）。
 utils/videoArtifacts.ts: AI 讲解视频围栏代码块（`sip-video`）序列化/解析、画幅/时长/创意风格预设、`/视频` 意图识别与回答主动推荐芯片判定纯函数。
 utils/useChatVideoGen.ts: 文章、音视频与电子书三端共用的 AI 讲解视频任务调度、650ms 进度轮询、取消与前台轻配置响应式 Hook。
+utils/imageArtifacts.ts: AI 问答生图围栏代码块（`sip-image`）序列化/解析、5 档画幅比例（`1:1`/`3:4`/`4:3`/`16:9`/`9:16` 含平台语义与微缩框尺寸）、自然语言比例与风格自动识别（`extractImageRatioFromText`/`extractImageStyleFromText`）、视觉风格预设及跨三端持久化偏好。
+utils/useChatImageGen.ts: 文章、音视频与电子书三端共用的后台非阻塞 AI 生图调度 Hook（按 `targetKey` 隔离任务、同步 Activity Center、自动应用自然语言识别出的比例/风格、失败内联重试且不锁对话输入）。
 store/walk.ts: 随机漫步抽取四类内容。书摘先选书再选句。保留会话历史与双向游标。
 store/appStore.ts: Reactive Solid-signal state store coordinating Readwise triage, filter-aware keyboard navigation with automatic next-page prefetch, paginated RSS/Social/Bookmarks streams (`loadOlderArticles`), live sidebar unread badge synchronization (`adjustSourceUnread`), universal channel/lifecycle reading heartbeats (`handleAppLifecycleChange`), batch subscription cleanup (`restorePersonalFeedsBatch`/`batchMuteSocialFeeds`/`batchMarkSourcesRead`), SubCast Media (deep-read/guide/chat), auto-draining bilingual title translation queue, `patchArticleContentHtml` cache sync, actionable AI setup toasts, Highlights (incl. `openHighlightFromCommand` deep-quote jump), Posters, Vocab, and Settings (with 4-pillar `resolveSettingsRoute` / `navigateSettings` deep-link & sub-tab routing).
 store/bookStore.ts: 增加 `trackBookProgressSave` 退出/切书进度落盘串行门禁、WebDAV 状态、手动/防抖自动同步、按需下载与释放缓存。importLocalBookFolder 供书架和设置批量导入本地文件并按书名匹配划线。Dedicated ebook domain store managing local Bookshelf items, 12 reading themes, BookReader state, Picker & Finder drag-and-drop (`importDroppedBookUris`) & custom-font importers, `sip://book/` deep-link navigation, Calibre/Kindle modals, and 20 custom AI prompts.

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: SIP_ACCENT 提供品牌橙。Popup/popupAnchor 提供根层下拉菜单。normalizeModelId 归一化模型 ID。depends on nsh primitives, appStore (unifiedSettings, localAgents, activeChatProviderId, activeChatModel, isProviderReadyInSettings, notify), sipApi.saveSettings, Icons
- * [OUTPUT]: exports SettingsAiScenarios per-scenario Provider, Model & conditional native reasoning-effort routing card (Global Default, Chat & Companion Q&A, Deep Read, AI Guide & HN Summary, Knowledge Cards, Bilingual & Selection Translation, Subtitle Translation, Smart Chapters)
+ * [OUTPUT]: exports SettingsAiScenarios per-scenario Provider, Model & conditional native reasoning-effort routing card (Global Default, Chat & Companion Q&A, Deep Read, AI Guide & HN Summary, Knowledge Cards, List Title Translation, Bilingual & Selection Translation, Subtitle Translation, Smart Chapters)
  * [POS]: Mounted inside SettingsAiPanel enabling multi-model, multi-tier & native effort assignment across Sip AI workflows
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -216,6 +216,7 @@ interface ScenarioRowDef {
     | "article"
     | "guide"
     | "cards"
+    | "title"
     | "bilingual"
     | "translate"
     | "chapters";
@@ -224,7 +225,7 @@ interface ScenarioRowDef {
   pKey: string;
   mKey: string;
   eKey: string;
-  googleModeKey?: "translateMode" | "bilingualTranslateMode";
+  googleModeKey?: "translateMode" | "bilingualTranslateMode" | "titleTranslateMode";
 }
 
 const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
@@ -267,6 +268,15 @@ const SCENARIO_ROWS: readonly ScenarioRowDef[] = [
     pKey: "cardsProvider",
     mKey: "cardsModel",
     eKey: "cardsEffort",
+  },
+  {
+    id: "title",
+    title: "列表标题翻译",
+    desc: "播客、视频、信息流与动态列表的外语标题自动双语（默认免费谷歌翻译，可切换轻量模型）",
+    pKey: "titleProvider",
+    mKey: "titleModel",
+    eKey: "titleEffort",
+    googleModeKey: "titleTranslateMode",
   },
   {
     id: "bilingual",
@@ -497,6 +507,14 @@ export function SettingsAiScenarios() {
               if (!gk) return false;
               const explicit = sub()[gk];
               if (explicit === "google") return true;
+              if (gk === "titleTranslateMode" && explicit === undefined) {
+                const tp = sub().titleProvider;
+                const tm = sub().titleModel;
+                const hasTitleCfg =
+                  (typeof tp === "string" && tp.trim().length > 0) ||
+                  (typeof tm === "string" && tm.trim().length > 0);
+                return !hasTitleCfg;
+              }
               if (gk === "bilingualTranslateMode" && explicit === undefined) {
                 const bp = sub().bilingualProvider;
                 const hasBp = typeof bp === "string" && bp.trim().length > 0;

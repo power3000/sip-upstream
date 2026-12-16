@@ -834,46 +834,17 @@ fn looks_like_audio_url(u: &str) -> bool {
         .any(|ext| base.ends_with(ext))
 }
 
-/// Best-effort extraction of readable article body HTML from a source URL (used when an RSS/WeChat preview or entry only has a short excerpt).
+/// Extracts readable article body HTML from a source URL via the unified 3-layer readability engine
+/// (site-specific extractors -> pure-Rust HTML5 dom_smoothie -> macOS WKWebView + Defuddle fallback).
 pub async fn fetch_readable_article_html(state: &SipState, url: &str) -> Result<String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        return Err(anyhow!("无效的文章链接"));
-    }
-    let resp = state
-        .http()
-        .get(trimmed)
-        .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
-        .send()
-        .await?
-        .error_for_status()?;
-    let bytes = resp.bytes().await?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err(anyhow!("页面内容过大"));
-    }
-    let html = String::from_utf8_lossy(&bytes).into_owned();
-    static SCRIPT_RE: once_cell::sync::Lazy<Regex> =
-        once_cell::sync::Lazy::new(|| Regex::new(r"(?is)<(?:script|style|noscript|svg|nav|footer|header)[^>]*>.*?</(?:script|style|noscript|svg|nav|footer|header)>").unwrap());
-    static WECHAT_RE: once_cell::sync::Lazy<Regex> =
-        once_cell::sync::Lazy::new(|| Regex::new(r#"(?is)<div[^>]*id=["']js_content["'][^>]*>(.*?)</div>\s*<script"#).unwrap());
-    static ARTICLE_RE: once_cell::sync::Lazy<Regex> =
-        once_cell::sync::Lazy::new(|| Regex::new(r"(?is)<article\b[^>]*>(.*?)</article>").unwrap());
-    static MAIN_RE: once_cell::sync::Lazy<Regex> =
-        once_cell::sync::Lazy::new(|| Regex::new(r"(?is)<main\b[^>]*>(.*?)</main>").unwrap());
-    static BODY_RE: once_cell::sync::Lazy<Regex> =
-        once_cell::sync::Lazy::new(|| Regex::new(r"(?is)<body\b[^>]*>(.*?)</body>").unwrap());
-
-    let region = WECHAT_RE
-        .captures(&html)
-        .and_then(|c| c.get(1))
-        .or_else(|| ARTICLE_RE.captures(&html).and_then(|c| c.get(1)))
-        .or_else(|| MAIN_RE.captures(&html).and_then(|c| c.get(1)))
-        .or_else(|| BODY_RE.captures(&html).and_then(|c| c.get(1)))
-        .map(|m| m.as_str())
-        .unwrap_or(&html);
-    let cleaned = SCRIPT_RE.replace_all(region, " ").into_owned();
-    let trimmed_clean = cleaned.trim().chars().take(120_000).collect::<String>();
-    if strip_html_summary(&trimmed_clean, 100).len() < 30 {
+    let extracted = crate::readability::fetch_and_extract_article(state, url, true).await?;
+    let trimmed_clean = extracted
+        .content_html
+        .trim()
+        .chars()
+        .take(240_000)
+        .collect::<String>();
+    if trimmed_clean.is_empty() {
         return Err(anyhow!("未能从原文页提取到正文"));
     }
     Ok(trimmed_clean)

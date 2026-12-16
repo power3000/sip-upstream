@@ -1,13 +1,22 @@
 /**
  * [INPUT]: depends on SipThemePalette from "./tokens"
- * [OUTPUT]: exports AiArtifact types, parseMindMapMarkdown, splitAiArtifactSegments, buildMindMapPrompt, buildVisualArtifactPrompt, and self-contained offline WKWebView HTML renderers (buildArtifactCanvasHtml) for mindmap, svg, and interactive html artifacts
+ * [OUTPUT]: exports AiArtifact types, parseMindMapMarkdown, splitAiArtifactSegments, buildMindMapPrompt, buildVisualArtifactPrompt, and self-contained offline WKWebView HTML renderers (buildArtifactCanvasHtml) for mindmap, mermaid (pele), infographic (@antv/infographic), svg, and interactive html artifacts
  * [POS]: Pure parsing and offline canvas HTML engine powering inline AI Artifact cards and fullscreen interactive Lightbox across Article, Media, and Book AI Q&A
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import type { SipThemePalette } from "./tokens";
 import { parseVideoArtifactBlock, type AiVideoArtifactData } from "./videoArtifacts";
+import { parseImageArtifactBlock, type AiImageArtifactData } from "./imageArtifacts";
+import { render as renderPeleMermaid } from "../vendor/pele.js";
 
-export type AiArtifactKind = "mindmap" | "svg" | "html" | "video";
+export type AiArtifactKind =
+  | "mindmap"
+  | "mermaid"
+  | "infographic"
+  | "svg"
+  | "html"
+  | "video"
+  | "image";
 
 export interface MindMapNode {
   id: string;
@@ -30,6 +39,12 @@ export interface AiArtifact {
     branchCount: number;
   };
   video?: AiVideoArtifactData;
+  image?: AiImageArtifactData;
+  mermaid?: {
+    svg: string | null;
+    diagramType?: string;
+    error?: string;
+  };
 }
 
 export type AiMessageSegment =
@@ -204,6 +219,62 @@ function extractHtmlOrSvgTitle(code: string, kind: "svg" | "html"): string {
   return "矢量图解";
 }
 
+/** Render a Mermaid diagram string synchronously into clean themed SVG using obsidianmd/pele. */
+export function renderMermaidSvg(code: string): {
+  svg: string | null;
+  diagramType?: string;
+  error?: string;
+} {
+  const trimmed = code.trim();
+  if (!trimmed) return { svg: null };
+  try {
+    const res = renderPeleMermaid(trimmed);
+    const svg = typeof res?.svg === "string" && res.svg.includes("<svg") ? res.svg : null;
+    const typeMatch = svg?.match(/class="[^"]*\bpele-([a-zA-Z0-9_-]+)/);
+    return {
+      svg,
+      diagramType: res?.type || typeMatch?.[1] || undefined,
+    };
+  } catch (e) {
+    return {
+      svg: null,
+      error: String(e).replace(/^Error:\s*/, ""),
+    };
+  }
+}
+
+function extractMermaidTitle(code: string, diagramType?: string): string {
+  const titleLine = code.match(/^\s*title\s+(.{1,60})$/im);
+  if (titleLine?.[1]?.trim()) return titleLine[1].trim();
+  const accTitle = code.match(/^\s*accTitle\s*:\s*(.{1,60})$/im);
+  if (accTitle?.[1]?.trim()) return accTitle[1].trim();
+  const labels: Record<string, string> = {
+    flowchart: "流程图",
+    sequence: "时序图",
+    class: "类图",
+    state: "状态图",
+    er: "ER 关系图",
+    gantt: "甘特图",
+    mindmap: "思维导图",
+    timeline: "时间线",
+    pie: "饼图",
+    quadrantChart: "四象限图",
+    xychart: "趋势图表",
+    kanban: "看板图",
+    architecture: "架构图",
+    c4: "C4 架构图",
+    sankey: "桑基图",
+    gitGraph: "分支图",
+  };
+  return diagramType && labels[diagramType] ? `Mermaid ${labels[diagramType]}` : "Mermaid 图表";
+}
+
+function extractInfographicTitle(code: string): string {
+  const m = code.match(/^\s*title\s+(.{1,60})$/im);
+  if (m?.[1]?.trim()) return m[1].trim().replace(/^["']|["']$/g, "");
+  return "矢量信息图";
+}
+
 function buildArtifact(
   kind: AiArtifactKind,
   code: string,
@@ -221,6 +292,26 @@ function buildArtifact(
       mindmap: parsed,
     };
   }
+  if (kind === "mermaid") {
+    const rendered = streaming ? { svg: null } : renderMermaidSvg(code);
+    return {
+      id: `artifact-mmd-${index}`,
+      kind: "mermaid",
+      title: extractMermaidTitle(code, rendered.diagramType),
+      code: code.trim(),
+      streaming,
+      mermaid: rendered,
+    };
+  }
+  if (kind === "infographic") {
+    return {
+      id: `artifact-info-${index}`,
+      kind: "infographic",
+      title: extractInfographicTitle(code),
+      code: code.trim(),
+      streaming,
+    };
+  }
   if (kind === "video") {
     const parsed = parseVideoArtifactBlock(code);
     return {
@@ -230,6 +321,17 @@ function buildArtifact(
       code: code.trim(),
       streaming,
       video: parsed ?? undefined,
+    };
+  }
+  if (kind === "image") {
+    const parsed = parseImageArtifactBlock(code);
+    return {
+      id: parsed?.id || `artifact-img-${index}`,
+      kind: "image",
+      title: parsed?.title || "AI 生成图解",
+      code: code.trim(),
+      streaming,
+      image: parsed ?? undefined,
     };
   }
   return {
@@ -269,6 +371,15 @@ export function splitAiArtifactSegments(
     if (rawLang === "sip-video") {
       kind = "video";
       explicitArtifact = true;
+    } else if (rawLang === "sip-image") {
+      kind = "image";
+      explicitArtifact = true;
+    } else if (rawLang === "mermaid") {
+      kind = "mermaid";
+      explicitArtifact = true;
+    } else if (rawLang === "infographic" || rawLang === "antv-infographic") {
+      kind = "infographic";
+      explicitArtifact = true;
     } else if (rawLang === "mindmap" || rawLang === "markmap") {
       kind = "mindmap";
       explicitArtifact = true;
@@ -302,7 +413,11 @@ export function splitAiArtifactSegments(
         ? !isStreaming || closed
           ? Boolean(parseVideoArtifactBlock(code))
           : true
-        : kind === "mindmap"
+        : kind === "image"
+          ? !isStreaming || closed
+            ? Boolean(parseImageArtifactBlock(code))
+            : true
+          : kind === "mindmap" || kind === "mermaid" || kind === "infographic"
         ? true
         : kind === "svg"
           ? isStreaming && !closed
@@ -1012,6 +1127,310 @@ ${raw}
 </html>`;
 }
 
+/**
+ * Builds an interactive themed Mermaid canvas using obsidianmd/pele SVG output,
+ * CSS variable theming synced with Sip's active light/dark palette, pan/zoom, and 2x PNG export.
+ */
+export function buildMermaidArtifactHtml(
+  artifact: AiArtifact,
+  palette: SipThemePalette,
+  isDark: boolean,
+  bookServerBaseUrl?: string
+): string {
+  const rendered = artifact.mermaid?.svg
+    ? artifact.mermaid
+    : renderMermaidSvg(artifact.code);
+  const peleThemeCss = `
+.pele {
+  --pele-bg: ${palette.paper};
+  --pele-fg: ${palette.ink};
+  --pele-muted: ${palette.muted};
+  --pele-line: ${palette.ink};
+  --pele-surface: ${palette.card};
+  --pele-surface-alt: ${palette.list};
+  --pele-border: ${palette.border};
+  --pele-accent: ${palette.accentDot};
+  --pele-font: var(--sip-font-sans);
+  --pele-radius: 8px;
+  max-width: 100%;
+  height: auto;
+}`;
+  const bodyContent = rendered.svg
+    ? rendered.svg
+    : `<div style="max-width:560px;padding:18px 20px;border-radius:12px;border:1px solid ${palette.border};background:${palette.card};color:${palette.ink};font-size:13px;line-height:1.6;">
+         <div style="font-weight:600;margin-bottom:6px;">Mermaid 语法未能解析</div>
+         <div style="color:${palette.muted};font-size:12px;margin-bottom:10px;">${escapeHtml(rendered.error || "请检查 Mermaid 图表语法")}</div>
+         <pre style="margin:0;padding:10px;border-radius:8px;background:${palette.list};overflow:auto;font-size:11.5px;">${escapeHtml(artifact.code)}</pre>
+       </div>`;
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escapeHtml(artifact.title)}</title>
+${buildFontLinks(bookServerBaseUrl)}
+<style>
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: ${palette.paper}; color: ${palette.ink};
+  color-scheme: ${isDark ? "dark" : "light"};
+  font-family: var(--sip-font-sans);
+}
+#stage {
+  width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+  cursor: grab; user-select: none; padding: 20px;
+}
+#stage.dragging { cursor: grabbing; }
+#wrap { transform-origin: center center; transition: transform 0.06s linear; max-width: 100%; max-height: 100%; display: flex; align-items: center; justify-content: center; }
+${peleThemeCss}
+</style>
+</head>
+<body>
+<div id="stage"><div id="wrap">${bodyContent}</div></div>
+<script>
+(function() {
+  const stage = document.getElementById("stage");
+  const wrap = document.getElementById("wrap");
+  let scale = 1, tx = 0, ty = 0, dragging = false, sx = 0, sy = 0;
+  function postHost(msg) {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nsh) {
+        window.webkit.messageHandlers.nsh.postMessage(JSON.stringify(msg));
+      } else if (window.parent !== window) {
+        window.parent.postMessage(JSON.stringify(msg), "*");
+      }
+    } catch {}
+  }
+  function apply() {
+    wrap.style.transform = "translate(" + tx + "px," + ty + "px) scale(" + scale + ")";
+    postHost({ type: "zoom", zoom: Math.round(scale * 100) });
+  }
+  stage.addEventListener("pointerdown", (e) => { dragging = true; sx = e.clientX - tx; sy = e.clientY - ty; stage.classList.add("dragging"); });
+  window.addEventListener("pointermove", (e) => { if (!dragging) return; tx = e.clientX - sx; ty = e.clientY - sy; apply(); });
+  window.addEventListener("pointerup", () => { dragging = false; stage.classList.remove("dragging"); });
+  stage.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.1 : 0.9;
+    scale = Math.max(0.3, Math.min(3.5, scale * factor));
+    apply();
+  }, { passive: false });
+  function exportPng(ticket) {
+    const svg = wrap.querySelector("svg");
+    if (!svg) return postHost({ type: "error", ticket, message: "未找到 Mermaid SVG 内容" });
+    const rect = svg.getBoundingClientRect();
+    const w = Math.max(480, Math.ceil(rect.width * 2));
+    const h = Math.max(320, Math.ceil(rect.height * 2));
+    const clone = svg.cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    const styleEl = document.createElementNS("http://www.w3.org/2000/svg", "style");
+    styleEl.textContent = ${JSON.stringify(peleThemeCss)};
+    clone.insertBefore(styleEl, clone.firstChild);
+    const blob = new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = ${JSON.stringify(palette.paper)};
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(url);
+      postHost({ type: "png", ticket, dataUri: c.toDataURL("image/png"), width: w, height: h });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); postHost({ type: "error", ticket, message: "Mermaid 导出 PNG 失败" }); };
+    img.src = url;
+  }
+  window.addEventListener("message", (ev) => {
+    let cmd; try { cmd = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data; } catch { return; }
+    if (!cmd) return;
+    if (cmd.type === "zoomIn") { scale = Math.min(3.5, scale * 1.2); apply(); }
+    else if (cmd.type === "zoomOut") { scale = Math.max(0.3, scale / 1.2); apply(); }
+    else if (cmd.type === "fit") { scale = 1; tx = 0; ty = 0; apply(); }
+    else if (cmd.type === "exportPng") { exportPng(cmd.ticket); }
+  });
+  postHost({ type: "ready" });
+})();
+</script>
+</body>
+</html>`;
+}
+
+/**
+ * Builds an offline interactive AntV Infographic canvas loaded from BookAssetServer's
+ * `/engine/infographic.min.js`, with Sip theme sync, pan/zoom, and 2x PNG export.
+ */
+export function buildInfographicArtifactHtml(
+  artifact: AiArtifact,
+  palette: SipThemePalette,
+  isDark: boolean,
+  bookServerBaseUrl?: string
+): string {
+  const scriptSrc = bookServerBaseUrl
+    ? `${bookServerBaseUrl.replace(/\/$/, "")}/engine/infographic.min.js`
+    : "";
+  const dslJson = JSON.stringify(artifact.code);
+  const paperJson = JSON.stringify(palette.paper);
+  const themeName = isDark ? "dark" : "default";
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escapeHtml(artifact.title)}</title>
+${buildFontLinks(bookServerBaseUrl)}
+<style>
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: ${palette.paper}; color: ${palette.ink};
+  color-scheme: ${isDark ? "dark" : "light"};
+  font-family: var(--sip-font-sans);
+}
+#stage {
+  width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;
+  cursor: grab; user-select: none; padding: 16px;
+}
+#stage.dragging { cursor: grabbing; }
+#wrap {
+  transform-origin: center center;
+  transition: transform 0.06s linear;
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+}
+#infographic-root {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+}
+#infographic-root svg {
+  max-width: 100%; max-height: 100%; width: auto; height: auto;
+}
+#fallback {
+  display: none; max-width: 560px; padding: 18px 20px; border-radius: 12px;
+  border: 1px solid ${palette.border}; background: ${palette.card}; color: ${palette.ink};
+  font-size: 13px; line-height: 1.6;
+}
+#fallback pre {
+  margin: 10px 0 0; padding: 10px; border-radius: 8px;
+  background: ${palette.list}; overflow: auto; font-size: 11.5px; max-height: 220px;
+}
+</style>
+${scriptSrc ? `<script src="${scriptSrc}"></script>` : ""}
+</head>
+<body>
+<div id="stage">
+  <div id="wrap">
+    <div id="infographic-root"></div>
+    <div id="fallback">
+      <div style="font-weight:600;margin-bottom:4px;">矢量信息图未能渲染</div>
+      <div id="fallback-msg" style="color:${palette.muted};font-size:12px;"></div>
+      <pre>${escapeHtml(artifact.code)}</pre>
+    </div>
+  </div>
+</div>
+<script>
+(function() {
+  const stage = document.getElementById("stage");
+  const wrap = document.getElementById("wrap");
+  const root = document.getElementById("infographic-root");
+  const fallback = document.getElementById("fallback");
+  const fallbackMsg = document.getElementById("fallback-msg");
+  const DSL = ${dslJson};
+  let scale = 1, tx = 0, ty = 0, dragging = false, sx = 0, sy = 0;
+
+  function postHost(msg) {
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nsh) {
+        window.webkit.messageHandlers.nsh.postMessage(JSON.stringify(msg));
+      } else if (window.parent !== window) {
+        window.parent.postMessage(JSON.stringify(msg), "*");
+      }
+    } catch {}
+  }
+  function showFallback(reason) {
+    root.style.display = "none";
+    fallback.style.display = "block";
+    fallbackMsg.textContent = reason || "请检查 AntV Infographic DSL 语法";
+  }
+  function renderInfographic() {
+    const lib = window.AntVInfographic;
+    const Ctor = lib && (lib.Infographic || lib.default);
+    if (!Ctor) {
+      showFallback("本地离线信息图引擎尚未就绪，请放大或刷新重试");
+      return;
+    }
+    try {
+      const inst = new Ctor({
+        container: "#infographic-root",
+        width: "100%",
+        height: "100%",
+        theme: ${JSON.stringify(themeName)},
+      });
+      inst.render(DSL);
+    } catch (e) {
+      showFallback(String(e && e.message ? e.message : e));
+    }
+  }
+  renderInfographic();
+
+  function apply() {
+    wrap.style.transform = "translate(" + tx + "px," + ty + "px) scale(" + scale + ")";
+    postHost({ type: "zoom", zoom: Math.round(scale * 100) });
+  }
+  stage.addEventListener("pointerdown", (e) => { dragging = true; sx = e.clientX - tx; sy = e.clientY - ty; stage.classList.add("dragging"); });
+  window.addEventListener("pointermove", (e) => { if (!dragging) return; tx = e.clientX - sx; ty = e.clientY - sy; apply(); });
+  window.addEventListener("pointerup", () => { dragging = false; stage.classList.remove("dragging"); });
+  stage.addEventListener("dblclick", () => { scale = 1; tx = 0; ty = 0; apply(); });
+  stage.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.1 : 0.9;
+    scale = Math.max(0.3, Math.min(3.5, scale * factor));
+    apply();
+  }, { passive: false });
+
+  function exportPng(ticket) {
+    const svg = root.querySelector("svg");
+    if (!svg) return postHost({ type: "error", ticket, message: "未找到信息图 SVG 内容" });
+    const rect = svg.getBoundingClientRect();
+    const w = Math.max(640, Math.ceil(rect.width * 2));
+    const h = Math.max(400, Math.ceil(rect.height * 2));
+    const clone = svg.cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    const blob = new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = ${paperJson};
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(url);
+      postHost({ type: "png", ticket, dataUri: c.toDataURL("image/png"), width: w, height: h });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); postHost({ type: "error", ticket, message: "信息图导出 PNG 失败" }); };
+    img.src = url;
+  }
+
+  window.addEventListener("message", (ev) => {
+    let cmd; try { cmd = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data; } catch { return; }
+    if (!cmd) return;
+    if (cmd.type === "zoomIn") { scale = Math.min(3.5, scale * 1.2); apply(); }
+    else if (cmd.type === "zoomOut") { scale = Math.max(0.3, scale / 1.2); apply(); }
+    else if (cmd.type === "fit") { scale = 1; tx = 0; ty = 0; apply(); }
+    else if (cmd.type === "exportPng") { exportPng(cmd.ticket); }
+  });
+  postHost({ type: "ready" });
+})();
+</script>
+</body>
+</html>`;
+}
+
 export function buildArtifactCanvasHtml(
   artifact: AiArtifact,
   palette: SipThemePalette,
@@ -1020,6 +1439,12 @@ export function buildArtifactCanvasHtml(
 ): string {
   if (artifact.kind === "mindmap") {
     return buildMindMapCanvasHtml(artifact, palette, isDark, bookServerBaseUrl);
+  }
+  if (artifact.kind === "mermaid") {
+    return buildMermaidArtifactHtml(artifact, palette, isDark, bookServerBaseUrl);
+  }
+  if (artifact.kind === "infographic") {
+    return buildInfographicArtifactHtml(artifact, palette, isDark, bookServerBaseUrl);
   }
   if (artifact.kind === "svg") {
     return buildSvgArtifactHtml(artifact, palette, bookServerBaseUrl);

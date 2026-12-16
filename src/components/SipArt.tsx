@@ -39,7 +39,7 @@ export function SipSpinner(props: {
 }) {
   const sz = props.size ?? 14;
   const stroke = props.strokeWidth ?? Math.max(1.8, sz * 0.14);
-  const color = props.color ?? "#FFFFFF";
+  const color = props.color ?? SIP_ACCENT.mark;
   const track = props.trackColor ?? "rgba(148, 144, 138, 0.28)";
 
   const phase = new AnimatedValue(0);

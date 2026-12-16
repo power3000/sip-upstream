@@ -22,6 +22,7 @@ import { sipApi } from "../api/client";
 import {
   activeChannel,
   batchMarkSourcesRead,
+  clipArrival,
   deleteFeedFolder,
   deleteMediaShowById,
   deletePersonalFeedById,
@@ -375,6 +376,20 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
     const pinned = pinnedSet();
     const ungrouped = groupIndex().get("");
     const list: SidebarMember[] = [];
+    // Local folders (including 网页剪藏) appear first for quick access
+    for (const obs of ungrouped?.obsidian ?? []) {
+      const subKey = makeSubKey("obsidian", obs.id);
+      if (pinned.has(subKey)) continue;
+      list.push({
+        subKey,
+        kind: "obsidian",
+        id: obs.id,
+        title: obs.name,
+        unread: Math.max(0, obs.unreadCount || 0),
+        updatedAt: obs.lastScanAt || obs.createdAt || 0,
+        rawObsidian: obs,
+      });
+    }
     for (const f of ungrouped?.feeds ?? []) {
       const subKey = makeSubKey("rss", f.id);
       if (pinned.has(subKey)) continue;
@@ -414,19 +429,6 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
         unread: Math.max(0, sh.unplayed || 0),
         updatedAt: sh.updatedAt || 0,
         rawShow: sh,
-      });
-    }
-    for (const obs of ungrouped?.obsidian ?? []) {
-      const subKey = makeSubKey("obsidian", obs.id);
-      if (pinned.has(subKey)) continue;
-      list.push({
-        subKey,
-        kind: "obsidian",
-        id: obs.id,
-        title: obs.name,
-        unread: Math.max(0, obs.unreadCount || 0),
-        updatedAt: obs.lastScanAt || obs.createdAt || 0,
-        rawObsidian: obs,
       });
     }
     return sortSidebarItems(list, sortMode(), subscriptionOrder()[FLAT_BUCKET]);
@@ -1161,6 +1163,10 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
           }))
         : {};
 
+    const isClipArrival = () =>
+      m().kind === "obsidian" && clipArrival()?.sourceId === m().id;
+    const isClipPulseOn = () => isClipArrival() && Boolean(clipArrival()?.pulse);
+
     return (
       <View class="relative">
         <If when={dropPos() === "before"}>
@@ -1172,6 +1178,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
           {...dragHandlers}
           onPress={() => {
             if (Date.now() < suppressPressUntil) return;
+            if (isClipArrival()) clipArrival.set(null);
             openMemberChannel(m());
           }}
           onContextMenu={(e) => openSubscriptionContextMenu(m(), p.bucket, e.pagePosition)}
@@ -1181,6 +1188,16 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
             paddingLeft: p.paddingLeft,
             cursor: "pointer",
             opacity: isDragged() ? 0.32 : 1,
+            backgroundColor: isClipArrival()
+              ? isClipPulseOn()
+                ? "rgba(217, 119, 6, 0.16)"
+                : "rgba(217, 119, 6, 0.06)"
+              : undefined,
+            borderColor: isClipArrival()
+              ? isClipPulseOn()
+                ? "rgba(217, 119, 6, 0.55)"
+                : "rgba(217, 119, 6, 0.22)"
+              : undefined,
           }}
           class={
             isMemberActive(m())
@@ -1196,7 +1213,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
                   <Ico
                     icon={memberIcon(m())}
                     size={12.5}
-                    class={isMemberActive(m()) ? SIP_ACCENT.text : "text-muted-foreground/85"}
+                    class={isMemberActive(m()) || isClipArrival() ? SIP_ACCENT.text : "text-muted-foreground/85"}
                   />
                 </View>
               }
@@ -1205,7 +1222,7 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
             </If>
             <Text
               class={
-                isMemberActive(m())
+                isMemberActive(m()) || isClipArrival()
                   ? "line-clamp-1 text-[12px] leading-[17px] font-medium text-foreground flex-1 min-w-0"
                   : "line-clamp-1 text-[12px] leading-[17px] font-normal text-muted-foreground flex-1 min-w-0"
               }
@@ -1214,7 +1231,18 @@ export function SidebarSubscriptions(_props: SidebarSubscriptionsProps) {
             </Text>
           </View>
           <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
-            <If when={m().unread > 0}>
+            <If when={isClipArrival()}>
+              <View
+                class="rounded-full px-1.5 py-[0.5px]"
+                style={{
+                  backgroundColor: SIP_ACCENT.mark,
+                  opacity: isClipPulseOn() ? 1 : 0.72,
+                }}
+              >
+                <Text class="text-[9.5px] font-semibold text-white">+1</Text>
+              </View>
+            </If>
+            <If when={!isClipArrival() && m().unread > 0}>
               <Text class="text-[10.5px] text-muted-foreground/80 px-0.5">
                 {String(m().unread)}
               </Text>

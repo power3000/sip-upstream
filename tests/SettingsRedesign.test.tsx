@@ -51,6 +51,11 @@ test("detectImageIntent 精准识别自然语言生图、图文并茂配图，�
     mode: "direct",
     prompt: "帮我画一张极简信息图",
   });
+  expect(detectImageIntent("生成漂亮信息图")).toEqual({
+    mode: "direct",
+    prompt: "生成漂亮信息图",
+  });
+  expect(detectImageIntent("生成 SVG 信息图")).toEqual({ mode: "none" });
   expect(detectImageIntent("解释一下量子纠缠原理并配一张图")).toEqual({
     mode: "with_answer",
     promptHint: "解释一下量子纠缠原理并配一张图",

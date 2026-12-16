@@ -27,6 +27,7 @@ import {
   Palette,
   PanelLeftClose,
   PanelLeftOpen,
+  Rss,
   Search,
   SlidersHorizontal,
   X,
@@ -53,7 +54,8 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: "appearance", label: "外观与界面", icon: Palette, groupTitle: "外观与阅读" },
   { id: "reading", label: "阅读、双语与输出", icon: SlidersHorizontal },
-  { id: "feeds", label: "订阅与文件夹", icon: Folder, groupTitle: "内容与书库" },
+  { id: "feeds", label: "订阅管理", icon: Rss, groupTitle: "内容与书库" },
+  { id: "folders", label: "本地文件夹", icon: Folder },
   { id: "social", label: "社交平台", icon: MessageCircle },
   { id: "books", label: "书库与同步", icon: BookOpen },
   { id: "ai", label: "AI 模型与路由", icon: Cpu, groupTitle: "AI 与连接" },
@@ -109,10 +111,10 @@ const SETTINGS_SEARCH_INDEX: SearchEntry[] = [
     keywords: "poster card export ratio 海报 卡片 导出 目录 比例 logo",
   },
   {
-    section: "feeds",
-    title: "本地文件夹（Obsidian / Markdown）",
-    desc: "添加与编辑本地 Markdown 文件夹订阅、写回策略与导出笔记",
-    keywords: "obsidian markdown folder local 本地文件夹 笔记 导出",
+    section: "folders",
+    title: "本地文件夹与网页剪藏位置",
+    desc: "添加与编辑本地 Markdown 文件夹、设置网页剪藏位置与导出笔记",
+    keywords: "obsidian markdown folder local clip 本地文件夹 笔记 导出 网页剪藏 抓取",
   },
   {
     section: "feeds",
@@ -425,8 +427,10 @@ export function SettingsView() {
               <SettingsReadingSection />
             </If>
             <If when={settingsSection() === "feeds"}>
-              <SettingsObsidianSection />
               <SettingsFeedsSection />
+            </If>
+            <If when={settingsSection() === "folders"}>
+              <SettingsObsidianSection />
             </If>
             <If when={settingsSection() === "social"}>
               <SettingsSocialPanel />

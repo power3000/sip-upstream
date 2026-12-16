@@ -1,6 +1,6 @@
 /**
- * [INPUT]: study 提供时间轴与章节。transcript_history 提供上一版标识。transcription 控制转写。cohere 提供独立模型。depends on subcast_core::{ai, asr, db, llm, model, ops, settings}, state::{SipState, TaskSink}
- * [OUTPUT]: 按发布时间分页列出订阅和独立单集，并在单集迁移后自动跟随解析规范 ID。校验 SubCast 本机模型 ID。云端服务独立读取模型。规范化 Gemini 模型 ID 并支持本地 Agent 模型拉取、真实对话级连通性测试（`test_llm_provider`）、`resolve_scenario_provider` 未就绪服务商自动降级默认引擎、并发池状态查询/重置与任务取消；`resolve_video_stream` 支持按流模式（`native-hls`/`proxy-hls`/`mp4`）分步容灾解析。exports SubCast media subscription, multi-engine transcription, translation, AI Guide, AI Q&A, Article AI Q&A, and settings handlers
+ * [INPUT]: study 提供时间轴与章节。transcript_history 提供上一版标识。transcription 控制转写。cohere 提供独立模型。walk_translation 提供批量标题 AI 翻译。depends on subcast_core::{ai, asr, db, llm, model, ops, settings}, state::{SipState, TaskSink}
+ * [OUTPUT]: 按发布时间分页列出订阅和独立单集，并在单集迁移后自动跟随解析规范 ID。校验 SubCast 本机模型 ID。云端服务独立读取模型。规范化 Gemini 模型 ID 并支持本地 Agent 模型拉取、真实对话级连通性测试（`test_llm_provider`）、`resolve_scenario_provider` 未就绪服务商自动降级默认引擎、`translate_titles` 支持 `titleTranslateMode`/`titleProvider` 可配置 AI 批量标题翻译与谷歌回退、并发池状态查询/重置与任务取消；`resolve_video_stream` 支持按流模式（`native-hls`/`proxy-hls`/`mp4`）分步容灾解析。exports SubCast media subscription, multi-engine transcription, translation, AI Guide, AI Q&A, Article AI Q&A, and settings handlers
  * [POS]: Native Rust bridge unifying SubCast's video/podcast/ASR/LLM engine into Sip
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -416,6 +416,22 @@ fn needs_chinese_title(text: &str) -> bool {
     latin >= 4 && cjk * 3 < latin
 }
 
+/// 列表标题翻译引擎路由：默认走免费谷歌翻译；当用户显式开启 AI 模式或指定标题翻译服务商/模型时走 AI 批量翻译。
+fn should_use_ai_for_titles(cfg: &Value) -> bool {
+    match cfg["titleTranslateMode"].as_str() {
+        Some("google") => false,
+        Some("auto" | "llm" | "ai") => true,
+        _ => {
+            cfg["titleProvider"]
+                .as_str()
+                .is_some_and(|p| !p.trim().is_empty())
+                || cfg["titleModel"]
+                    .as_str()
+                    .is_some_and(|m| !m.trim().is_empty())
+        }
+    }
+}
+
 /// Translates a batch of English episode/article titles to Chinese with SQLite blob caching (SubCast bilingual list titles).
 pub async fn translate_titles(state: &SipState, items: Vec<(String, String)>) -> Result<Value> {
     let mut out = serde_json::Map::new();
@@ -438,7 +454,44 @@ pub async fn translate_titles(state: &SipState, items: Vec<(String, String)>) ->
 
     if !missing.is_empty() {
         let texts: Vec<String> = missing.iter().map(|(_, t)| t.clone()).collect();
-        if let Ok(translated) = ops::translate_texts(&state.subcast, &texts, Some("zh-CN")).await {
+        let cfg = settings::load_effective(&state.subcast).unwrap_or_default();
+        let mut translated_opt: Option<Vec<String>> = None;
+
+        if should_use_ai_for_titles(&cfg) {
+            if let Ok(prov) = resolve_scenario_provider(
+                &state.subcast,
+                "titleProvider",
+                "titleModel",
+                None,
+                None,
+            ) {
+                if settings::provider_ready(&prov) {
+                    let secs = if prov.provider.protocol == "cli" { 45 } else { 25 };
+                    if let Ok(Some(res)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(secs),
+                        crate::walk_translation::translate_titles_with_llm(
+                            &state.subcast,
+                            &prov,
+                            &texts,
+                        ),
+                    )
+                    .await
+                    {
+                        if res.len() == texts.len() {
+                            translated_opt = Some(res);
+                        }
+                    }
+                }
+            }
+        }
+
+        if translated_opt.is_none() {
+            translated_opt = ops::translate_texts(&state.subcast, &texts, Some("zh-CN"))
+                .await
+                .ok();
+        }
+
+        if let Some(translated) = translated_opt {
             let conn = state.subcast.db.lock();
             for ((id, orig), zh) in missing.into_iter().zip(translated.into_iter()) {
                 let clean = zh.trim().to_string();
@@ -470,6 +523,16 @@ fn asr_cloud(state: &SipState, engine: &str) -> Result<Option<subcast_core::clou
         return Ok(None);
     }
     settings::resolve_cloud_asr(&state.subcast, Some(engine), None)
+}
+
+#[test]
+fn title_translation_mode_defaults_to_google() {
+    assert!(!should_use_ai_for_titles(&json!({})));
+    assert!(!should_use_ai_for_titles(&json!({"titleTranslateMode": "google", "titleProvider": "deepseek"})));
+    assert!(should_use_ai_for_titles(&json!({"titleTranslateMode": "auto"})));
+    assert!(should_use_ai_for_titles(&json!({"titleTranslateMode": "llm"})));
+    assert!(should_use_ai_for_titles(&json!({"titleProvider": "deepseek"})));
+    assert!(should_use_ai_for_titles(&json!({"titleModel": "deepseek-chat"})));
 }
 
 #[test]
@@ -829,19 +892,21 @@ pub async fn ask_episode(
     provider_id: Option<&str>,
     model: Option<&str>,
     stream_key: Option<&str>,
+    allow_notes_fallback: bool,
 ) -> Result<Value> {
     let episode_id = resolve_episode_id(state, episode_id)?;
     let sink = state.stream_sink(stream_key);
-    let res = ai::ask_episode(
+    let res = ai::ask_episode_with_fallback(
         &state.subcast,
         &episode_id,
         question,
-        None,
         provider_id.filter(|s| !s.is_empty()),
         model.filter(|s| !s.is_empty()),
+        None,
         Some("zh-CN"),
         reset,
         true,
+        allow_notes_fallback,
         &sink,
     )
     .await;
@@ -1065,6 +1130,7 @@ pub async fn reset_agent_pool(state: &SipState, kind_str: Option<&str>) -> Resul
 pub fn cancel_ai_job(state: &SipState, request_id: Option<&str>, task_id: Option<&str>) -> Value {
     if let Some(rid) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
         state.subcast.cancel(rid);
+        crate::image_gen::cancel_image_job(rid);
         if let Some(rest) = rid.strip_prefix("ep-guide:") {
             if let Some((ep_id, _)) = rest.rsplit_once(':') {
                 state.subcast.cancel(&format!("guide:{ep_id}"));
@@ -1499,6 +1565,7 @@ fn normalize_gemini_settings(subcast: &mut Value) {
         ("guideProvider", "guideModel"),
         ("cardsProvider", "cardsModel"),
         ("bilingualProvider", "bilingualModel"),
+        ("titleProvider", "titleModel"),
         ("chaptersProvider", "chaptersModel"),
         ("translateProvider", "translateModel"),
     ] {
@@ -1569,7 +1636,7 @@ fn default_cloud_model_efforts(provider_id: &str, models: &[String]) -> serde_js
     for m in models {
         let ml = m.to_ascii_lowercase();
         let levels: Option<&[&str]> = match provider_id {
-            "openai" if ml.starts_with("gpt-5") || ml.starts_with("o3") || ml.starts_with("o4") => {
+            "openai" | "chatgpt" if ml.starts_with("gpt-5") || ml.starts_with("o3") || ml.starts_with("o4") => {
                 Some(&["low", "medium", "high"])
             }
             "google-gemini" if ml.starts_with("gemini-4") || ml.starts_with("gemini-3") || ml.starts_with("gemini-2.5") => {

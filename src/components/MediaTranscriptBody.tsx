@@ -153,7 +153,7 @@ export function MediaTranscriptBody(props: MediaTranscriptBodyProps) {
 
   const zhEngineLabel = computed(() => {
     const eng = props.detail().zhEngine;
-    if (eng === "shared") return "SubCast 社区共享双语";
+    if (eng === "shared") return "社区共享双语";
     if (eng === "llm") return "AI 语境精翻";
     if (eng === "google") return "免费极速翻译";
     if (eng === "youtube") return "YouTube 官方中字";

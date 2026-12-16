@@ -196,6 +196,8 @@ fn default_subtitle_order() -> String { "zh-first".to_string() }
 fn default_bilingual_mode() -> String { "bilingual".to_string() }
 fn default_bilingual_order() -> String { "orig-first".to_string() }
 fn default_bilingual_style() -> String { "subtle".to_string() }
+fn default_bilingual_translate_style() -> String { "standard".to_string() }
+fn default_english_level() -> String { "off".to_string() }
 fn default_media_layout() -> String { "side".to_string() }
 fn default_subtitle_font_size() -> i32 { 15 }
 fn default_sidebar_width() -> i32 { 226 }
@@ -289,6 +291,10 @@ pub struct SipSettings {
     pub bilingual_order: String,
     #[serde(default = "default_bilingual_style")]
     pub bilingual_style: String,
+    #[serde(default = "default_bilingual_translate_style")]
+    pub bilingual_translate_style: String,
+    #[serde(default = "default_english_level")]
+    pub english_level: String,
     #[serde(default = "default_true")]
     pub auto_fetch_subtitles: bool,
     #[serde(default)]
@@ -297,6 +303,8 @@ pub struct SipSettings {
     pub poster_show_logo: bool,
     #[serde(default)]
     pub poster_directory: String,
+    #[serde(default)]
+    pub clip_folder_path: String,
     #[serde(default)]
     pub poster_ratio: String,
     #[serde(default)]
@@ -370,10 +378,13 @@ impl Default for SipSettings {
             bilingual_default_mode: default_bilingual_mode(),
             bilingual_order: default_bilingual_order(),
             bilingual_style: default_bilingual_style(),
+            bilingual_translate_style: default_bilingual_translate_style(),
+            english_level: default_english_level(),
             auto_fetch_subtitles: true,
             poster_auto_save: false,
             poster_show_logo: true,
             poster_directory: String::new(),
+            clip_folder_path: String::new(),
             poster_ratio: "3:4".into(),
             show_rates: Default::default(),
             read_rate: None,
@@ -604,6 +615,10 @@ impl RssDb {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS known_words (
+                lemma TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS behavior_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 item_id TEXT NOT NULL,
@@ -666,6 +681,7 @@ impl RssDb {
             );
             ",
         )?;
+        crate::activity_history::ensure_schema(&conn)?;
         // Smooth backward-compatible column migrations on highlights, personal_feeds, articles
         for ddl in [
             "ALTER TABLE highlights ADD COLUMN color TEXT NOT NULL DEFAULT 'amber'",
@@ -2428,6 +2444,34 @@ impl RssDb {
         Ok(())
     }
 
+    // ── Known English Words (Difficult-Words Threshold Suppression) ─────────
+    pub fn list_known_words(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT lemma FROM known_words ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn add_known_word(&self, lemma: &str) -> Result<()> {
+        let clean = lemma.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO known_words (lemma, created_at) VALUES (?1, ?2)",
+            params![clean, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_known_word(&self, lemma: &str) -> Result<()> {
+        let clean = lemma.trim().to_ascii_lowercase();
+        self.conn
+            .execute("DELETE FROM known_words WHERE lemma = ?1", params![clean])?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

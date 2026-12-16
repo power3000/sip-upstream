@@ -4,6 +4,7 @@
  * [POS]: Crate root of ext/sip-native registered via #[native_module("sip-native")]
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
+mod activity_history;
 mod ambient_brain;
 mod book_ai;
 mod book_db;
@@ -31,6 +32,7 @@ mod card_art;
 mod cards;
 mod quote_poster;
 mod discovery;
+mod english_study;
 mod font_assets;
 mod hackerbooks;
 mod hn;
@@ -43,6 +45,7 @@ mod models_catalog;
 mod obsidian_db;
 mod obsidian_source;
 mod query_dsl;
+mod readability;
 mod recommend_pool;
 mod recommender;
 mod router;
@@ -57,6 +60,7 @@ mod state;
 mod system_fonts;
 mod walk_translation;
 mod web_archive;
+mod web_clipper;
 mod webdav_client;
 mod weread_sync;
 mod wk_cookies;

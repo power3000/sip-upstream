@@ -65,6 +65,33 @@ const SHORTCUTS = [
 
 const CHANGELOG_ITEMS = [
   {
+    ver: "v0.3.6",
+    date: "2026-12-15",
+    notes: [
+      "全新三层网页正文提取引擎：站点特化提取器（微信/GitHub/Substack/arXiv）+ 纯 Rust HTML5 DOM 解析（dom_smoothie）+ macOS 离屏 WKWebView 内嵌 Defuddle 兜底，彻底告别正文提取乱码与属性泄漏。",
+      "文章外链右键新增「抓取」：一键将任意外部链接保存为本地图文 Markdown（自动下载配图），侧栏呼吸高亮 +1 动画标出落点并支持「立即查看」。",
+      "设置拆分「订阅管理」与「本地文件夹」独立 Tab；支持浏览修改已有本地文件夹路径与自定义网页剪藏位置，本地剪藏在侧栏靠前展示。",
+      "全新 4 步交互式欢迎引导（Onboarding）：支持实时试切 5 套主题与明暗模式、查看 AI 与离线转写就绪态及高频快捷键。",
+      "英文精读支持难词高亮标注与长难句解析；新增 AntV Infographic 信息图卡片、对话生图与活动中心历史记录。",
+    ],
+  },
+  {
+    ver: "v0.3.5",
+    date: "2026-12-15",
+    notes: [
+      "纯客户端 AI 讲解视频生成（HTML/SVG 自由舞台 + TTS 配音 + 双语字幕 + VideoToolbox 硬件封装 MP4）。",
+      "对话内直接生图与 AI Artifact 交互卡片、Magpie 模型选择器、统一 TTS 朗读控制条与词光（Word Atlas）富媒体词典。",
+    ],
+  },
+  {
+    ver: "v0.3.4",
+    date: "2026-12-14",
+    notes: [
+      "卡片工具栏与小红书知识卡片 AI 提炼引擎升级，支持流式容错解析与防盗链图片加载。",
+      "优化本机字体检索、中英文字体分离与阅读排版细节。",
+    ],
+  },
+  {
     ver: "v0.3.2",
     date: "2026-12",
     notes: [
@@ -88,7 +115,7 @@ const CHANGELOG_ITEMS = [
     ver: "v0.1.0",
     date: "2026-12",
     notes: [
-      "原生 NSH 0.9 + Rust 架构，整合乔木 RSS 精选、个人 RSS/OPML、1,342 独立博客、SubCast 视频/播客精听与本地电子书（EPUB / PDF / MOBI / AZW3 / MD / TXT）阅读引擎。",
+      "原生 NSH 0.9 + Rust 架构，整合乔木 RSS 精选、个人 RSS/OPML、1,342 独立博客、视频/播客精听与本地电子书（EPUB / PDF / MOBI / AZW3 / MD / TXT）阅读引擎。",
       "全量电子书能力：Foliate/PDF.js 离线引擎、12 套纸张主题、霞鹜文楷/思源/朱雀仿宋字体、AI 伴读 Markdown 流式问答、句级 TTS 高亮跟随、Finder 拖入导入、Calibre 与 Kindle 无线传书。",
       "原生 macOS 视觉打磨：NSVisualEffectView 毛玻璃侧栏与浮层、统一 48px 顶栏基准线、红绿灯安全区适配与极简三段式侧边栏。",
       "新增「为你推荐」纯本地隐私算法栏目（跨文章/视听/电子书 TF-IDF + MMR 多样性 + 15% 探索）及 GitHub Releases 双轨增量在线更新通道。",
@@ -589,28 +616,38 @@ export function SettingsAboutSection() {
         </If>
 
         <If when={updateState().kind === "pkg" || updateState().kind === "app"}>
-          <View class="rounded-xl bg-sip-dot/10 border border-[#E5D6C0] dark:border-[#3D3124] px-4 py-3 flex-row items-center justify-between gap-3">
-            <View class="flex-1 gap-0.5">
-              <Text class="text-[13px] font-semibold text-foreground">
-                发现新版本 v{(updateState() as { version: string }).version}
-                {updateState().kind === "pkg" ? "（轻量增量热更新）" : ""}
-              </Text>
-              <Text class="text-[11px] text-muted-foreground">
-                {(updateState() as { downloading?: boolean; pct?: number; ready?: boolean }).downloading
-                  ? `正在下载并验证签名… ${(updateState() as { pct?: number }).pct ?? 0}%`
-                  : (updateState() as { ready?: boolean }).ready
-                    ? "已准备就绪，重启后立即生效"
-                    : (updateState() as { notes?: string | null }).notes || "点击右侧按钮快速升级"}
-              </Text>
+          <View class="rounded-xl bg-sip-dot/10 border border-[#E5D6C0] dark:border-[#3D3124] px-4 py-3 gap-2.5">
+            <View class="flex-row items-center justify-between gap-3">
+              <View class="flex-1 gap-0.5">
+                <Text class="text-[13px] font-semibold text-foreground">
+                  发现新版本 v{(updateState() as { version: string }).version}
+                  {updateState().kind === "pkg" ? "（轻量增量热更新）" : "（支持 zstd 差分增量更新）"}
+                </Text>
+                <If when={Boolean((updateState() as { downloading?: boolean; ready?: boolean }).downloading || (updateState() as { ready?: boolean }).ready)}>
+                  <Text class="text-[11.5px] text-muted-foreground">
+                    {(updateState() as { downloading?: boolean }).downloading
+                      ? `正在下载并验证签名… ${(updateState() as { pct?: number }).pct ?? 0}%`
+                      : "已准备就绪，重启后立即生效"}
+                  </Text>
+                </If>
+              </View>
+              <SipButton
+                size="sm"
+                variant="primary"
+                loading={() => Boolean((updateState() as { downloading?: boolean }).downloading)}
+                loadingLabel="下载更新中…"
+                label={() => ((updateState() as { ready?: boolean }).ready ? "立即重启生效" : "下载并更新")}
+                onPress={() => void applyUpdate()}
+              />
             </View>
-            <SipButton
-              size="sm"
-              variant="primary"
-              loading={() => Boolean((updateState() as { downloading?: boolean }).downloading)}
-              loadingLabel="下载更新中…"
-              label={() => ((updateState() as { ready?: boolean }).ready ? "立即重启生效" : "下载并更新")}
-              onPress={() => void applyUpdate()}
-            />
+            <If when={Boolean((updateState() as { notes?: string | null }).notes)}>
+              <View class="rounded-lg bg-card/80 border border-border/70 px-3 py-2 gap-1">
+                <Text class="text-[11px] font-semibold text-muted-foreground">本次更新日志</Text>
+                <Text class="text-[11.5px] leading-[18px] text-foreground">
+                  {String((updateState() as { notes?: string | null }).notes || "").trim()}
+                </Text>
+              </View>
+            </If>
           </View>
         </If>
 

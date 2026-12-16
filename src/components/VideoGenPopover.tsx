@@ -171,13 +171,13 @@ export function VideoGenProgressBar(props: VideoGenProgressBarProps) {
   return (
     <View class="rounded-xl border border-primary/30 bg-primary/5 px-3 py-2.5 gap-2 my-1">
       <View class="flex-row items-center justify-between gap-2">
-        <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
+        <View class="flex-row items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
           <Ico icon={Clapperboard} size={13} class={SIP_ACCENT.icon} />
-          <Text class="text-[12px] font-medium text-foreground line-clamp-1">
+          <Text class="flex-1 min-w-0 text-[12px] font-medium text-foreground line-clamp-1">
             {props.message() || "正在生成讲解视频…"}
           </Text>
         </View>
-        <View class="flex-row items-center gap-2 shrink-0">
+        <View class="flex-row items-center gap-2" style={{ flexShrink: 0 }}>
           <Text class="text-[11px] font-medium text-muted-foreground">{`${pct()}%`}</Text>
           <View
             role="button"
@@ -197,6 +197,43 @@ export function VideoGenProgressBar(props: VideoGenProgressBarProps) {
             backgroundColor: SIP_ACCENT.mark,
           }}
         />
+      </View>
+      <Text class="text-[10.5px] text-muted-foreground">
+        后台独立制片中，可继续提问或切换其他文章，完成后自动回写本对话
+      </Text>
+    </View>
+  );
+}
+
+export function VideoGenErrorCard(props: {
+  message: () => string;
+  onRetry: () => void;
+  onDismiss: () => void;
+}) {
+  return (
+    <View class="rounded-xl border border-red-300/60 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/35 px-3 py-2.5 gap-2 my-1">
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="flex-1 min-w-0 text-[11.5px] leading-[17px] text-red-700 dark:text-red-300">
+          {props.message()}
+        </Text>
+        <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
+          <View
+            role="button"
+            style={{ cursor: "pointer" }}
+            onPress={() => props.onRetry()}
+            class="px-2.5 py-1 rounded-md bg-primary hover:opacity-90 active:opacity-75"
+          >
+            <Text class="text-[11px] font-medium text-primary-foreground">重试</Text>
+          </View>
+          <View
+            role="button"
+            style={{ cursor: "pointer" }}
+            onPress={() => props.onDismiss()}
+            class="px-2 py-1 rounded-md bg-secondary/80 hover:bg-secondary active:opacity-75"
+          >
+            <Text class="text-[11px] text-foreground">关闭</Text>
+          </View>
+        </View>
       </View>
     </View>
   );

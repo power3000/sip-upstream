@@ -9,6 +9,7 @@ import { Overlayer } from "foliate-js/overlayer.js";
 import { searchMatcher } from "foliate-js/search.js";
 import { textWalker } from "foliate-js/text-walker.js";
 import { Marked } from "marked";
+import { render as renderPeleMermaid } from "../../src/vendor/pele.js";
 import { getDocument, Util } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { WorkerMessageHandler } from "pdfjs-dist/legacy/build/pdf.worker.mjs";
 import { PDF_CMAP_OPTIONS } from "../../../qiaomu-reader/src/pdf-cmaps.js";
@@ -329,6 +330,24 @@ function makeTextBook(bytes, fileName) {
     const rawHtml = parser.parse(stripped, { async: false });
     const parsed = new DOMParser().parseFromString(rawHtml, "text/html");
     for (const bad of parsed.querySelectorAll("script,style,iframe,object,embed,form")) bad.remove();
+    // Render ```mermaid blocks offline via obsidianmd/pele
+    for (const codeEl of Array.from(parsed.querySelectorAll("pre > code.language-mermaid"))) {
+      const pre = codeEl.parentElement;
+      const src = (codeEl.textContent || "").trim();
+      if (!pre || !src) continue;
+      try {
+        const res = renderPeleMermaid(src);
+        if (res && typeof res.svg === "string" && res.svg.includes("<svg")) {
+          const holder = parsed.createElement("div");
+          holder.setAttribute("class", "sip-mermaid-block");
+          holder.setAttribute("style", "margin:18px 0;padding:12px;border-radius:10px;overflow-x:auto;display:flex;justify-content:center;");
+          holder.innerHTML = res.svg;
+          pre.replaceWith(holder);
+        }
+      } catch {
+        // keep original code block on invalid Mermaid syntax
+      }
+    }
     const headings = Array.from(parsed.querySelectorAll("h1,h2,h3"));
     headings.forEach((h, i) => {
       if (!h.id) h.id = `sip-h-${i}`;

@@ -4,18 +4,22 @@
  * [POS]: Shared AI Artifact presentation layer mounted inside all 3 AI chat panels; clicking expand opens global AiArtifactModal
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { Clipboard, signal, Text, View } from "nsh";
+import { Clipboard, colorScheme, Image, signal, Text, View, WebView } from "nsh";
 import { TextView } from "nsh/base";
 import { notify, openAiArtifactModal } from "../store/appStore";
+import { bookServer } from "../store/bookStore";
 import {
+  buildArtifactCanvasHtml,
   splitAiArtifactSegments,
   type AiArtifact,
   type MindMapNode,
 } from "../utils/aiArtifacts";
 import { repairStreamingMarkdown } from "../utils/streamingMarkdown";
-import { SIP_ACCENT } from "../utils/tokens";
+import { activeThemePalette, SIP_ACCENT } from "../utils/tokens";
 import { AiStreamCaret } from "./AiChatEmptyIntro";
+import { AiImageArtifactCard } from "./AiImageArtifactCard";
 import { AiVideoArtifactCard } from "./AiVideoArtifactCard";
+import type { AiImageArtifactData, ImageAspectRatio } from "../utils/imageArtifacts";
 import {
   Check,
   ChevronDown,
@@ -42,7 +46,10 @@ const BRANCH_DOT_COLORS = [
 export interface AiArtifactCardProps {
   artifact: () => AiArtifact;
   onSeekSeconds?: (seconds: number) => void;
+  onImagePress?: (event: { image: { src: string } }) => void;
   onRegenerateVideo?: (prompt: string) => void;
+  onRedrawImage?: (image: AiImageArtifactData, nextRatio: ImageAspectRatio) => void;
+  onImageToVideo?: (image: AiImageArtifactData) => void;
 }
 
 export function AiArtifactCard(props: AiArtifactCardProps) {
@@ -51,6 +58,16 @@ export function AiArtifactCard(props: AiArtifactCardProps) {
       <AiVideoArtifactCard
         video={() => props.artifact().video!}
         onRegenerate={props.onRegenerateVideo}
+      />
+    );
+  }
+  if (props.artifact().kind === "image" && props.artifact().image) {
+    return (
+      <AiImageArtifactCard
+        image={() => props.artifact().image!}
+        onImagePress={props.onImagePress}
+        onRedrawWithRatio={props.onRedrawImage}
+        onTurnIntoVideo={props.onImageToVideo}
       />
     );
   }
@@ -85,14 +102,16 @@ export function AiArtifactCard(props: AiArtifactCardProps) {
   const kindLabel = () => {
     const k = props.artifact().kind;
     if (k === "mindmap") return "思维导图";
+    if (k === "mermaid") return "Mermaid 图表";
+    if (k === "infographic") return "矢量信息图";
     if (k === "svg") return "矢量图解";
     return "交互图解";
   };
 
   const kindIcon = () => {
     const k = props.artifact().kind;
-    if (k === "mindmap") return GitBranch;
-    if (k === "svg") return Layers;
+    if (k === "mindmap" || k === "mermaid") return GitBranch;
+    if (k === "svg" || k === "infographic") return Layers;
     return Code2;
   };
 
@@ -203,26 +222,50 @@ export function AiArtifactCard(props: AiArtifactCardProps) {
         <If
           when={props.artifact().kind === "mindmap"}
           else={
-            <View
-              role="button"
-              onPress={openFullscreen}
-              style={{ cursor: "pointer" }}
-              class="px-3.5 py-3 gap-2 hover:bg-accent/40 active:opacity-80"
-            >
-              <Text class="text-[12px] text-foreground/85 leading-[19px]">
-                {props.artifact().kind === "svg"
-                  ? "已生成矢量图解，支持无损缩放、拖拽与高清 PNG 导出。"
-                  : "已生成交互式 HTML 图解（Artifact），支持在画布中直接交互并导出独立网页。"}
-              </Text>
-              <View class="flex-row items-center gap-1.5">
-                <Text
-                  class="text-[11.5px] font-medium"
-                  style={{ color: SIP_ACCENT.mark }}
+            <If
+              when={
+                props.artifact().kind === "mermaid" ||
+                props.artifact().kind === "infographic"
+              }
+              else={
+                <View
+                  role="button"
+                  onPress={openFullscreen}
+                  style={{ cursor: "pointer" }}
+                  class="px-3.5 py-3 gap-2 hover:bg-accent/40 active:opacity-80"
                 >
-                  点击打开全屏交互画布 →
-                </Text>
+                  <Text class="text-[12px] text-foreground/85 leading-[19px]">
+                    {props.artifact().kind === "svg"
+                      ? "已生成矢量图解，支持无损缩放、拖拽与高清 PNG 导出。"
+                      : "已生成交互式 HTML 图解（Artifact），支持在画布中直接交互并导出独立网页。"}
+                  </Text>
+                  <View class="flex-row items-center gap-1.5">
+                    <Text
+                      class="text-[11.5px] font-medium"
+                      style={{ color: SIP_ACCENT.mark }}
+                    >
+                      点击打开全屏交互画布 →
+                    </Text>
+                  </View>
+                </View>
+              }
+            >
+              {/* Inline live Mermaid / AntV Infographic SVG preview */}
+              <View
+                class="w-full"
+                style={{ height: props.artifact().kind === "infographic" ? 248 : 220 }}
+              >
+                <WebView
+                  html={buildArtifactCanvasHtml(
+                    props.artifact(),
+                    activeThemePalette(),
+                    colorScheme() === "dark",
+                    bookServer()?.baseUrl
+                  )}
+                  class="w-full h-full"
+                />
               </View>
-            </View>
+            </If>
           }
         >
           {/* Compact interactive 2-level outline tree inside narrow inspector */}
@@ -353,11 +396,79 @@ export interface AiArtifactMessageProps {
   onLinkPress?: (event: { url: string }) => void;
   onSeekSeconds?: (seconds: number) => void;
   onRegenerateVideo?: (prompt: string) => void;
+  onRedrawImage?: (image: AiImageArtifactData, nextRatio: ImageAspectRatio) => void;
+  onImageToVideo?: (image: AiImageArtifactData) => void;
+}
+
+type MessageChunk =
+  | { kind: "text"; content: string }
+  | { kind: "image"; alt: string; src: string };
+
+const LOCAL_MD_IMAGE_RE = /!\[([^\]]*)\]\((file:\/\/[^\n)]+\.(?:png|jpe?g|webp|gif))\)/gi;
+
+function encodeFileUrl(raw: string): string {
+  return raw.replace(/ /g, "%20").replace(/\(/g, "%28").replace(/\)/g, "%29");
+}
+
+function splitTextAndLocalImages(markdown: string): MessageChunk[] {
+  const out: MessageChunk[] = [];
+  let lastIndex = 0;
+  LOCAL_MD_IMAGE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = LOCAL_MD_IMAGE_RE.exec(markdown)) !== null) {
+    const before = markdown.slice(lastIndex, m.index).trim();
+    if (before) out.push({ kind: "text", content: before });
+    const alt = (m[1] ?? "").trim();
+    const src = encodeFileUrl((m[2] ?? "").trim());
+    if (src) out.push({ kind: "image", alt, src });
+    lastIndex = m.index + m[0].length;
+  }
+  const tail = markdown.slice(lastIndex).trim();
+  if (tail) out.push({ kind: "text", content: tail });
+  return out.length > 0 ? out : [{ kind: "text", content: markdown }];
+}
+
+function ChatGeneratedImageCard(props: {
+  src: () => string;
+  alt: () => string;
+  onPress?: () => void;
+}) {
+  const aspect = signal(1);
+  const boxWidth = signal(280);
+  const imgHeight = () => {
+    const w = Math.max(180, boxWidth());
+    const r = aspect();
+    return Math.max(140, Math.min(460, Math.round(w / Math.max(0.45, Math.min(2.4, r)))));
+  };
+
+  return (
+    <View
+      onLayout={(e) => {
+        if (e.bounds.size.width > 80) boxWidth.set(Math.floor(e.bounds.size.width));
+      }}
+      onPress={props.onPress}
+      role="button"
+      style={{ cursor: "pointer" }}
+      class="w-full rounded-xl overflow-hidden border border-border bg-muted/40 my-1 active:opacity-90"
+    >
+      <Image
+        src={props.src()}
+        onLoad={(e) => {
+          if (e.size.width > 0 && e.size.height > 0) {
+            aspect.set(e.size.width / e.size.height);
+          }
+        }}
+        style={{ width: boxWidth(), height: imgHeight() }}
+        class="object-contain"
+      />
+    </View>
+  );
 }
 
 /**
  * Drop-in replacement for <TextView markdown={...} /> in AI chat bubbles:
- * renders standard Markdown via TextView and upgrades mindmap/svg/html blocks into AiArtifactCard.
+ * renders standard Markdown via TextView, upgrades local generated file:// images into crisp clickable native Image cards,
+ * and upgrades mindmap/svg/html/video blocks into AiArtifactCard.
  */
 export function AiArtifactMessage(props: AiArtifactMessageProps) {
   const segments = () =>
@@ -368,31 +479,62 @@ export function AiArtifactMessage(props: AiArtifactMessageProps) {
       <Each of={segments()}>
         {(seg, idx) => {
           const isLast = () => idx() === segments().length - 1;
-          const textContent = () => {
+          const chunks = () => {
             const raw = (seg() as { kind: "text"; content: string }).content;
-            return props.streaming?.() && isLast() ? repairStreamingMarkdown(raw) : raw;
+            const prepared =
+              props.streaming?.() && isLast() ? repairStreamingMarkdown(raw) : raw;
+            return splitTextAndLocalImages(prepared);
           };
           return (
             <If
               when={seg().kind === "artifact"}
               else={
-                <TextView
-                  markdown={textContent()}
-                  selectable
-                  onImagePress={props.onImagePress}
-                  onLinkPress={props.onLinkPress}
-                  streamingCaret={
-                    props.streaming?.() && isLast() ? props.streamingCaret : undefined
-                  }
-                  styles={props.styles}
-                  class={props.class ?? "text-foreground"}
-                />
+                <View class="gap-1.5">
+                  <Each of={chunks()}>
+                    {(chunk, cIdx) => {
+                      const isLastChunk = () => isLast() && cIdx() === chunks().length - 1;
+                      return (
+                        <If
+                          when={chunk().kind === "image"}
+                          else={
+                            <TextView
+                              markdown={(chunk() as { kind: "text"; content: string }).content}
+                              selectable
+                              onImagePress={props.onImagePress}
+                              onLinkPress={props.onLinkPress}
+                              streamingCaret={
+                                props.streaming?.() && isLastChunk()
+                                  ? props.streamingCaret
+                                  : undefined
+                              }
+                              styles={props.styles}
+                              class={props.class ?? "text-foreground"}
+                            />
+                          }
+                        >
+                          <ChatGeneratedImageCard
+                            src={() => (chunk() as { kind: "image"; src: string }).src}
+                            alt={() => (chunk() as { kind: "image"; alt: string }).alt}
+                            onPress={() =>
+                              props.onImagePress?.({
+                                image: { src: (chunk() as { kind: "image"; src: string }).src },
+                              })
+                            }
+                          />
+                        </If>
+                      );
+                    }}
+                  </Each>
+                </View>
               }
             >
               <AiArtifactCard
                 artifact={() => (seg() as { kind: "artifact"; artifact: AiArtifact }).artifact}
                 onSeekSeconds={props.onSeekSeconds}
+                onImagePress={props.onImagePress}
                 onRegenerateVideo={props.onRegenerateVideo}
+                onRedrawImage={props.onRedrawImage}
+                onImageToVideo={props.onImageToVideo}
               />
             </If>
           );

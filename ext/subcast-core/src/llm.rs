@@ -11,12 +11,35 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 const KEYRING_SERVICE: &str = "ai.qiaomu.subcast";
 static NO_KEYCHAIN: AtomicBool = AtomicBool::new(false);
+static KEY_PERSIST_HOOK: OnceLock<Arc<dyn Fn(&str, &str) + Send + Sync>> = OnceLock::new();
 
 pub fn set_no_keychain(skip: bool) {
     NO_KEYCHAIN.store(skip, Ordering::Relaxed);
+}
+
+/// Register a host persistence hook (e.g. Sip's `keys.local.json`) so runtime OAuth token
+/// refreshes (such as ChatGPT SIWC rotating refresh tokens) persist cleanly across restarts
+/// even when macOS Keychain is skipped.
+pub fn set_key_persist_hook(hook: Arc<dyn Fn(&str, &str) + Send + Sync>) {
+    let _ = KEY_PERSIST_HOOK.set(hook);
+}
+
+fn env_var_name(provider: &str) -> String {
+    let suffix: String = provider
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("SUBCAST_API_KEY_{suffix}")
 }
 
 fn skip_keychain() -> bool {
@@ -59,6 +82,24 @@ fn macos_delete_keychain(provider: &str) {
 }
 
 pub fn set_key(provider: &str, key: &str) -> Result<()> {
+    let var = env_var_name(provider);
+    let trimmed = key.trim();
+    // Keep process env in sync immediately so subsequent `get_key` reads the rotated token.
+    if trimmed.is_empty() {
+        unsafe {
+            std::env::remove_var(&var);
+        }
+    } else {
+        unsafe {
+            std::env::set_var(&var, trimmed);
+        }
+    }
+    if let Some(hook) = KEY_PERSIST_HOOK.get() {
+        hook(provider, trimmed);
+    }
+    if skip_keychain() {
+        return Ok(());
+    }
     let entry = keyring::Entry::new(KEYRING_SERVICE, provider)?;
     if key.is_empty() {
         if let Err(err) = entry.delete_credential() {
@@ -383,13 +424,16 @@ async fn chat_chatgpt_siwc(
                 Some(t)
             }
         });
-    let model = if p.model.trim().is_empty() {
+    let raw_model = p.model.trim();
+    let model = if raw_model.is_empty() || raw_model.eq_ignore_ascii_case("default") {
         "gpt-5.4"
     } else {
-        p.model.trim()
+        raw_model
     };
     let body = crate::oauth::build_chatgpt_responses_body(model, system, messages, effort);
-    let url = format!("{}/responses", p.base_url.trim_end_matches('/'));
+    let base = p.base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() { "https://api.openai.com/v1" } else { base };
+    let url = format!("{base}/responses");
     let res = net::client()
         .post(&url)
         .bearer_auth(&token)

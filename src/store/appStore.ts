@@ -11,6 +11,7 @@ import { bumpSettingsWriteEpoch, getSettingsWriteEpoch, sipApi } from "../api/cl
 import { formatAiMemoryPrefix } from "../utils/aiMemoryPrompt";
 import type { AiArtifact } from "../utils/aiArtifacts";
 import { auxiliaryModelHealth } from "../utils/auxiliaryModelHealth";
+import { recognition } from "./transcription";
 import type {
   ChannelSelection,
   ChatTurn,
@@ -741,6 +742,13 @@ export function getMediaAiJob(kind: "deep" | "guide", episodeId: string): MediaA
 // Live streaming text buffers for real-time word-by-word rendering
 export const articleChatStream = signal<{ articleId: string; text: string } | null>(null);
 export const episodeChatStream = signal<{ episodeId: string; text: string } | null>(null);
+export interface EpisodeChatPrepState {
+  episodeId: string;
+  engineLabel: string;
+  message: string;
+  progress: number;
+}
+export const episodeChatPrep = signal<EpisodeChatPrepState | null>(null);
 export const episodeDeepStream = signal<{ episodeId: string; text: string } | null>(null);
 export const episodeGuideStream = signal<{ episodeId: string; text: string } | null>(null);
 
@@ -2468,12 +2476,102 @@ export async function addLocalFolder(folderPath: string, name: string) {
   notify(`已添加「${res.source.name}」，共 ${res.scan.indexed} 篇`);
 }
 
-export async function editLocalFolder(prefs: Pick<ObsidianSource, "id" | "name" | "writebackMode">) {
+const clippingUrls = new Set<string>();
+
+export interface ClipArrivalHighlight {
+  sourceId: string;
+  sourceName: string;
+  title: string;
+  articleId?: string | null;
+  pulse: boolean;
+}
+
+export const clipArrival = signal<ClipArrivalHighlight | null>(null);
+let clipArrivalTimer: ReturnType<typeof setTimeout> | null = null;
+let clipArrivalPulseInterval: ReturnType<typeof setInterval> | null = null;
+
+function triggerClipArrival(sourceId: string, sourceName: string, title: string, articleId?: string | null) {
+  if (clipArrivalTimer) clearTimeout(clipArrivalTimer);
+  if (clipArrivalPulseInterval) clearInterval(clipArrivalPulseInterval);
+
+  if (!sidebarVisible()) {
+    sidebarVisible.set(true);
+  }
+  clipArrival.set({ sourceId, sourceName, title, articleId, pulse: true });
+
+  let ticks = 0;
+  clipArrivalPulseInterval = setInterval(() => {
+    ticks += 1;
+    const cur = clipArrival();
+    if (!cur || cur.sourceId !== sourceId) {
+      if (clipArrivalPulseInterval) clearInterval(clipArrivalPulseInterval);
+      clipArrivalPulseInterval = null;
+      return;
+    }
+    clipArrival.set({ ...cur, pulse: ticks % 2 === 0 });
+  }, 520);
+
+  clipArrivalTimer = setTimeout(() => {
+    if (clipArrivalPulseInterval) clearInterval(clipArrivalPulseInterval);
+    clipArrivalPulseInterval = null;
+    clipArrivalTimer = null;
+    clipArrival.set(null);
+  }, 4800);
+}
+
+export async function clipExternalLinkToFolder(url: string) {
+  const trimmed = (url || "").trim();
+  if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+    notify("请右键点击 http/https 外部链接进行抓取", "error");
+    return null;
+  }
+  if (clippingUrls.has(trimmed)) {
+    notify("该链接正在抓取中，请稍候…");
+    return null;
+  }
+  clippingUrls.add(trimmed);
+  notify("正在抓取链接…");
+  try {
+    const res = await sipApi.clipUrlToFolder(trimmed);
+    obsidianSources.set(res.sources);
+    const ch = activeChannel();
+    if (ch.mode === "obsidian" && ch.sourceId === res.source.id) {
+      void loadCurrentStream(false);
+    }
+    triggerClipArrival(res.source.id, res.source.name, res.title, res.article?.id ?? null);
+    const imgHint = res.imageCount > 0 ? `（含 ${res.imageCount} 张图）` : "";
+    notify(`已存入左侧「${res.source.name}」${imgHint}`, "info", {
+      label: "立即查看",
+      onPress: () => {
+        clipArrival.set(null);
+        void (async () => {
+          await selectChannel({
+            mode: "obsidian",
+            sourceId: res.source.id,
+            label: res.source.name,
+          });
+          if (res.article?.id) {
+            void openArticle(res.article.id);
+          }
+        })();
+      },
+    });
+    return res;
+  } catch (e) {
+    notify(`抓取失败：${String(e).replace(/^Error:\s*/i, "")}`, "error");
+    return null;
+  } finally {
+    clippingUrls.delete(trimmed);
+  }
+}
+
+export async function editLocalFolder(prefs: Pick<ObsidianSource, "id" | "name" | "writebackMode"> & { folderPath?: string }) {
   const { sources } = await sipApi.updateLocalFolder(prefs);
   obsidianSources.set(sources);
   const ch = activeChannel();
   if (ch.mode === "obsidian" && ch.sourceId === prefs.id) {
     activeChannel.set({ ...ch, label: prefs.name });
+    if (prefs.folderPath) void loadCurrentStream(false);
   }
   articles.update(list => list.map(a => a.sourceId === prefs.id ? { ...a, sourceName: prefs.name } : a));
   const current = activeArticle();
@@ -3334,7 +3432,193 @@ export async function cancelTranslateEpisode(episodeId: string) {
   }
 }
 
+type TranscriptWaitDecision =
+  | { status: "ready" }
+  | { status: "fallback_notes" }
+  | { status: "cancelled" }
+  | { status: "failed"; error: string };
+
+interface ActiveTranscriptWait {
+  episodeId: string;
+  startedByWait: boolean;
+  resolve: (decision: TranscriptWaitDecision) => void;
+  timer: ReturnType<typeof setInterval>;
+}
+
+const activeTranscriptWaits = new Map<string, ActiveTranscriptWait>();
+
+function settleTranscriptWait(key: string, decision: TranscriptWaitDecision) {
+  const w = activeTranscriptWaits.get(key);
+  if (!w) return;
+  activeTranscriptWaits.delete(key);
+  clearInterval(w.timer);
+  w.resolve(decision);
+}
+
+export async function cancelEpisodeChatPrep(episodeId: string, stopTranscribe = true) {
+  const key = `chat:${episodeId}`;
+  const w = activeTranscriptWaits.get(key);
+  const shouldStop = stopTranscribe && Boolean(w?.startedByWait);
+  settleTranscriptWait(key, { status: "cancelled" });
+  episodeChatPrep.set(null);
+  if (shouldStop) {
+    try {
+      const { tasks } = await sipApi.controlTranscription(episodeId, "stop");
+      activeTasks.set(tasks);
+    } catch {
+      // Ignore if transcription already ended
+    }
+  }
+}
+
+export function fallbackEpisodeChatToNotes(episodeId: string) {
+  const key = `chat:${episodeId}`;
+  settleTranscriptWait(key, { status: "fallback_notes" });
+  episodeChatPrep.set(null);
+}
+
+/**
+ * Ensures an episode has a transcript before running AI Q&A / Guide / Deep Read.
+ * Reuses any in-flight `transcribe:{episodeId}` task or starts one using the user's
+ * configured default ASR engine (which checks official & SubCast shared captions first).
+ */
+export async function ensureEpisodeTranscript(
+  episodeId: string,
+  opts: {
+    purpose: "chat" | "guide" | "deep";
+    onProgress?: (task: TaskStatus | null, label: string) => void;
+  }
+): Promise<TranscriptWaitDecision> {
+  const cur = activeEpisodeDetail();
+  if (cur && cur.episode.id === episodeId && (cur.transcript?.segments?.length ?? 0) > 0) {
+    return { status: "ready" };
+  }
+  try {
+    const det = await sipApi.getEpisodeDetail(episodeId);
+    if ((det.transcript?.segments?.length ?? 0) > 0) {
+      if (selectedEpisodeId() === episodeId) activeEpisodeDetail.set(det);
+      return { status: "ready" };
+    }
+  } catch {
+    // Fall through to transcription attempt
+  }
+
+  const rec = recognition(unifiedSettings());
+  const taskId = `transcribe:${episodeId}`;
+  const alreadyRunning = activeTasks().some((t) => t.id === taskId && !t.done);
+  let startedByWait = false;
+
+  if (!alreadyRunning) {
+    if (rec.unavailable) {
+      return {
+        status: "failed",
+        error: `当前云端语音识别（${rec.label}）尚未配置 API Key，请在「设置 → 语音识别」配置或切换本机模型`,
+      };
+    }
+    try {
+      await sipApi.startTranscribe({
+        id: episodeId,
+        engine: rec.engine,
+        model: rec.model,
+        language: rec.language,
+        skipShared: false,
+      });
+      startedByWait = true;
+      const { tasks } = await sipApi.tasks();
+      activeTasks.update((list) => [
+        ...list.filter((t) => t.id !== taskId),
+        ...tasks.filter((t) => t.id === taskId && !t.done),
+      ]);
+    } catch (e) {
+      return { status: "failed", error: String(e) };
+    }
+  }
+
+  const waitKey = `${opts.purpose}:${episodeId}`;
+  // Cancel any stale waiter for the same purpose + episode
+  settleTranscriptWait(waitKey, { status: "cancelled" });
+
+  return new Promise<TranscriptWaitDecision>((resolve) => {
+    const startedAt = Date.now();
+    let checkingDetail = false;
+    const poll = () => {
+      const task = activeTasks().find((t) => t.id === taskId) ?? null;
+      opts.onProgress?.(task, rec.label);
+      if (task && task.done) {
+        if (task.stage === "stopped") {
+          settleTranscriptWait(waitKey, { status: "cancelled" });
+          return;
+        }
+        if (task.error) {
+          settleTranscriptWait(waitKey, { status: "failed", error: task.error });
+          return;
+        }
+        if (!checkingDetail) {
+          checkingDetail = true;
+          void sipApi
+            .getEpisodeDetail(episodeId)
+            .then((det) => {
+              if (selectedEpisodeId() === episodeId) activeEpisodeDetail.set(det);
+              if ((det.transcript?.segments?.length ?? 0) > 0) {
+                settleTranscriptWait(waitKey, { status: "ready" });
+              } else {
+                settleTranscriptWait(waitKey, {
+                  status: "failed",
+                  error: "转写已完成但未生成有效字幕",
+                });
+              }
+            })
+            .catch((e) => {
+              settleTranscriptWait(waitKey, { status: "failed", error: String(e) });
+            });
+        }
+        return;
+      }
+      if (!task && Date.now() - startedAt > 4000 && !checkingDetail) {
+        checkingDetail = true;
+        void sipApi
+          .getEpisodeDetail(episodeId)
+          .then((det) => {
+            if (selectedEpisodeId() === episodeId) activeEpisodeDetail.set(det);
+            if ((det.transcript?.segments?.length ?? 0) > 0) {
+              settleTranscriptWait(waitKey, { status: "ready" });
+            } else {
+              settleTranscriptWait(waitKey, {
+                status: "failed",
+                error: "字幕转写任务已中断，请重试",
+              });
+            }
+          })
+          .catch(() => {
+            settleTranscriptWait(waitKey, {
+              status: "failed",
+              error: "字幕转写任务已中断，请重试",
+            });
+          });
+      }
+    };
+    const timer = setInterval(poll, 600);
+    activeTranscriptWaits.set(waitKey, { episodeId, startedByWait, resolve, timer });
+    poll();
+  });
+}
+
 export async function cancelMediaAiJob(kind: "deep" | "guide", episodeId: string) {
+  const waitKey = `${kind}:${episodeId}`;
+  if (activeTranscriptWaits.has(waitKey)) {
+    const w = activeTranscriptWaits.get(waitKey);
+    const shouldStop = Boolean(w?.startedByWait);
+    settleTranscriptWait(waitKey, { status: "cancelled" });
+    if (shouldStop) {
+      try {
+        const { tasks } = await sipApi.controlTranscription(episodeId, "stop");
+        activeTasks.set(tasks);
+      } catch {
+        // Ignore if already ended
+      }
+    }
+    return;
+  }
   const job = getMediaAiJob(kind, episodeId);
   if (!job) return;
   try {
@@ -3359,20 +3643,47 @@ export async function generateActiveDeepArticle(episodeId: string, regenerate = 
       reqId: streamKey,
     },
   }));
-  episodeDeepStream.set({ episodeId, text: "" });
-  const stopPoll = startAiStreamPoll(
-    streamKey,
-    (text) => {
-      episodeDeepStream.set({ episodeId, text });
-    },
-    (status) => {
-      mediaAiJobs.update((prev) => {
-        const cur = prev[key];
-        return cur ? { ...prev, [key]: { ...cur, queueStatus: status || undefined } } : prev;
-      });
-    }
-  );
+  const setQueueStatus = (status: string | undefined) => {
+    mediaAiJobs.update((prev) => {
+      const cur = prev[key];
+      return cur ? { ...prev, [key]: { ...cur, queueStatus: status } } : prev;
+    });
+  };
+  let stopPoll: (() => void) | null = null;
   try {
+    const prep = await ensureEpisodeTranscript(episodeId, {
+      purpose: "deep",
+      onProgress: (task, label) => {
+        const pct = task && task.progress > 0 ? ` ${Math.round(task.progress * 100)}%` : "";
+        const detail = task?.message ? ` · ${task.message}` : "";
+        setQueueStatus(`步骤 1/2 · 正在获取逐字稿（${label}${pct}）${detail}`);
+      },
+    });
+    if (prep.status === "cancelled") {
+      notify("已取消精读生成");
+      return;
+    }
+    if (prep.status === "failed") {
+      notify(`获取字幕失败：${prep.error}`, "error", {
+        label: "语音识别设置",
+        onPress: () => {
+          toastMessage.set(null);
+          openSettingsPage("voice", "asr");
+        },
+      });
+      return;
+    }
+    setQueueStatus("步骤 2/2 · 已获取逐字稿，正在生成深度精读…");
+    episodeDeepStream.set({ episodeId, text: "" });
+    stopPoll = startAiStreamPoll(
+      streamKey,
+      (text) => {
+        episodeDeepStream.set({ episodeId, text });
+      },
+      (status) => {
+        setQueueStatus(status || undefined);
+      }
+    );
     await sipApi.generateDeepArticle(
       episodeId,
       regenerate,
@@ -3398,7 +3709,7 @@ export async function generateActiveDeepArticle(episodeId: string, regenerate = 
       notify(`生成精读失败：${msg}`, "error");
     }
   } finally {
-    stopPoll();
+    stopPoll?.();
     episodeDeepStream.set(null);
     mediaAiJobs.update((prev) => {
       const next = { ...prev };
@@ -3422,20 +3733,47 @@ export async function generateActiveGuide(episodeId: string, regenerate = false)
       reqId: streamKey,
     },
   }));
-  episodeGuideStream.set({ episodeId, text: "" });
-  const stopPoll = startAiStreamPoll(
-    streamKey,
-    (text) => {
-      episodeGuideStream.set({ episodeId, text });
-    },
-    (status) => {
-      mediaAiJobs.update((prev) => {
-        const cur = prev[key];
-        return cur ? { ...prev, [key]: { ...cur, queueStatus: status || undefined } } : prev;
-      });
-    }
-  );
+  const setQueueStatus = (status: string | undefined) => {
+    mediaAiJobs.update((prev) => {
+      const cur = prev[key];
+      return cur ? { ...prev, [key]: { ...cur, queueStatus: status } } : prev;
+    });
+  };
+  let stopPoll: (() => void) | null = null;
   try {
+    const prep = await ensureEpisodeTranscript(episodeId, {
+      purpose: "guide",
+      onProgress: (task, label) => {
+        const pct = task && task.progress > 0 ? ` ${Math.round(task.progress * 100)}%` : "";
+        const detail = task?.message ? ` · ${task.message}` : "";
+        setQueueStatus(`步骤 1/2 · 正在获取逐字稿（${label}${pct}）${detail}`);
+      },
+    });
+    if (prep.status === "cancelled") {
+      notify("已取消导读生成");
+      return;
+    }
+    if (prep.status === "failed") {
+      notify(`获取字幕失败：${prep.error}`, "error", {
+        label: "语音识别设置",
+        onPress: () => {
+          toastMessage.set(null);
+          openSettingsPage("voice", "asr");
+        },
+      });
+      return;
+    }
+    setQueueStatus("步骤 2/2 · 已获取逐字稿，正在生成 AI 导读…");
+    episodeGuideStream.set({ episodeId, text: "" });
+    stopPoll = startAiStreamPoll(
+      streamKey,
+      (text) => {
+        episodeGuideStream.set({ episodeId, text });
+      },
+      (status) => {
+        setQueueStatus(status || undefined);
+      }
+    );
     await sipApi.generateGuide(
       episodeId,
       regenerate,
@@ -3461,7 +3799,7 @@ export async function generateActiveGuide(episodeId: string, regenerate = false)
       notify(`生成导读失败：${msg}`, "error");
     }
   } finally {
-    stopPoll();
+    stopPoll?.();
     episodeGuideStream.set(null);
     mediaAiJobs.update((prev) => {
       const next = { ...prev };
@@ -3471,10 +3809,16 @@ export async function generateActiveGuide(episodeId: string, regenerate = false)
   }
 }
 
-export async function askActiveEpisode(episodeId: string, question: string, reset = false) {
+export async function askActiveEpisode(
+  episodeId: string,
+  question: string,
+  reset = false,
+  options?: { allowNotesFallback?: boolean }
+) {
   const q = question.trim();
   if (!q) return;
   const curBefore = activeEpisodeDetail();
+  const prevChat = curBefore && curBefore.episode.id === episodeId ? curBefore.chat : null;
   if (curBefore && curBefore.episode.id === episodeId) {
     const baseChat = reset ? [] : curBefore.chat;
     activeEpisodeDetail.set({
@@ -3482,7 +3826,64 @@ export async function askActiveEpisode(episodeId: string, question: string, rese
       chat: [...baseChat, { role: "user", content: q }],
     });
   }
-  mediaBusyLabel.set("AI 正在结合完整逐字稿思考…");
+
+  let useNotesFallback = Boolean(options?.allowNotesFallback);
+  if (!useNotesFallback) {
+    const hasSubNow =
+      curBefore &&
+      curBefore.episode.id === episodeId &&
+      (curBefore.transcript?.segments?.length ?? 0) > 0;
+    if (!hasSubNow) {
+      const rec = recognition(unifiedSettings());
+      episodeChatPrep.set({
+        episodeId,
+        engineLabel: rec.label,
+        message: "正在查找官方/共享字幕或准备转写…",
+        progress: 0,
+      });
+      const prep = await ensureEpisodeTranscript(episodeId, {
+        purpose: "chat",
+        onProgress: (task, label) => {
+          episodeChatPrep.set({
+            episodeId,
+            engineLabel: label,
+            message: task?.message || "正在转写音频生成逐字稿…",
+            progress: task?.progress ?? 0,
+          });
+        },
+      });
+      episodeChatPrep.set(null);
+      if (prep.status === "cancelled") {
+        const curNow = activeEpisodeDetail();
+        if (curNow && curNow.episode.id === episodeId && prevChat) {
+          activeEpisodeDetail.set({ ...curNow, chat: prevChat });
+        }
+        notify("已取消本次问答");
+        return;
+      }
+      if (prep.status === "failed") {
+        const curNow = activeEpisodeDetail();
+        if (curNow && curNow.episode.id === episodeId && prevChat) {
+          activeEpisodeDetail.set({ ...curNow, chat: prevChat });
+        }
+        notify(`获取字幕失败：${prep.error}`, "error", {
+          label: "语音识别设置",
+          onPress: () => {
+            toastMessage.set(null);
+            openSettingsPage("voice", "asr");
+          },
+        });
+        return;
+      }
+      if (prep.status === "fallback_notes") {
+        useNotesFallback = true;
+      }
+    }
+  }
+
+  mediaBusyLabel.set(
+    useNotesFallback ? "AI 正在基于本集简介思考…" : "AI 正在结合完整逐字稿思考…"
+  );
   const streamKey = `ep-chat:${episodeId}:${Date.now()}`;
   episodeChatStream.set({ episodeId, text: "" });
   const stopPoll = startAiStreamPoll(streamKey, (text) => {
@@ -3495,7 +3896,8 @@ export async function askActiveEpisode(episodeId: string, question: string, rese
       reset,
       activeChatProviderId() || undefined,
       activeChatModel() || undefined,
-      streamKey
+      streamKey,
+      useNotesFallback
     );
     const cur = activeEpisodeDetail();
     if (cur && cur.episode.id === episodeId) {

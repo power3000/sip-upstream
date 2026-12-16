@@ -6997,50 +6997,43 @@ pub async fn clip_single_url(state: &SipState, raw_url: &str) -> Result<Value> {
     }
     let html = resp.text().await.unwrap_or_default();
 
-    static SCRIPT_STYLE_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?is)<(?:script|style|noscript)[^>]*>[\s\S]*?</(?:script|style|noscript)>").unwrap());
-    static OG_TITLE_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r#"(?is)<meta[^>]+(?:property|name)=["'](?:og:title|twitter:title)["'][^>]+content=["']([^"']+)["']"#).unwrap()
-    });
-    static HTML_TITLE_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r#"(?is)<title[^>]*>([^<]+)</title>"#).unwrap());
-    static OG_DESC_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r#"(?is)<meta[^>]+(?:property|name)=["'](?:og:description|description)["'][^>]+content=["']([^"']+)["']"#).unwrap()
-    });
-    static OG_IMG_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r#"(?is)<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']"#).unwrap()
-    });
-    static AUTHOR_RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r#"(?is)<meta[^>]+(?:name|property)=["']author["'][^>]+content=["']([^"']+)["']"#).unwrap()
-    });
+    let extracted = match crate::readability::extract_from_html(&html, &final_url) {
+        Ok(art) if art.text_content.chars().count() >= 120 => Ok(art),
+        other => crate::readability::fetch_and_extract_article(state, &final_url, true)
+            .await
+            .or(other),
+    };
 
-    let title = OG_TITLE_RE
-        .captures(&html)
-        .or_else(|| HTML_TITLE_RE.captures(&html))
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| final_url.clone());
+    let (title, desc, og_img, author_name, body_text, content_html) = match extracted {
+        Ok(art) => {
+            let t = if !art.title.trim().is_empty() {
+                art.title.trim().to_string()
+            } else {
+                final_url.clone()
+            };
+            let d = art.excerpt.unwrap_or_default();
+            let img = art.lead_image.map(|u| proxy_if_needed(state, &u));
+            let author = art
+                .byline
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| domain_from_url(&final_url));
+            (t, d, img, author, art.text_content, art.content_html)
+        }
+        Err(_) => {
+            let fallback_title = final_url.clone();
+            let fallback_html = plain_social_text_to_html(&fallback_title);
+            (
+                fallback_title.clone(),
+                String::new(),
+                None,
+                domain_from_url(&final_url),
+                fallback_title,
+                fallback_html,
+            )
+        }
+    };
 
-    let desc = OG_DESC_RE
-        .captures(&html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string())
-        .unwrap_or_default();
-
-    let og_img = OG_IMG_RE
-        .captures(&html)
-        .and_then(|c| c.get(1))
-        .map(|m| proxy_if_needed(state, m.as_str().trim()));
-
-    let author_name = AUTHOR_RE
-        .captures(&html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| domain_from_url(&final_url));
-
-    let mut imgs: Vec<String> = extract_all_images(&html)
+    let mut imgs: Vec<String> = extract_all_images(&content_html)
         .into_iter()
         .take(6)
         .map(|u| proxy_if_needed(state, &u))
@@ -7050,17 +7043,6 @@ pub async fn clip_single_url(state: &SipState, raw_url: &str) -> Result<Value> {
             imgs.insert(0, og.clone());
         }
     }
-
-    let cleaned_html = SCRIPT_STYLE_RE.replace_all(&html, "");
-    let plain_body = strip_tags_keep_breaks(&cleaned_html);
-    let body_text = if plain_body.chars().count() >= 40 {
-        plain_body
-    } else if !desc.is_empty() {
-        format!("{title}\n\n{desc}")
-    } else {
-        title.clone()
-    };
-    let content_html = plain_social_text_to_html(&body_text);
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let meta = SocialPostMeta {

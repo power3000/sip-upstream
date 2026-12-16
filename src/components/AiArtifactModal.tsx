@@ -203,14 +203,16 @@ export function AiArtifactModal() {
   const kindTitle = () => {
     const k = artifact()?.kind;
     if (k === "mindmap") return "思维导图";
+    if (k === "mermaid") return "Mermaid 图表";
+    if (k === "infographic") return "矢量信息图";
     if (k === "svg") return "矢量图解";
     return "交互图解";
   };
 
   const kindIcon = () => {
     const k = artifact()?.kind;
-    if (k === "mindmap") return GitBranch;
-    if (k === "svg") return Layers;
+    if (k === "mindmap" || k === "mermaid") return GitBranch;
+    if (k === "svg" || k === "infographic") return Layers;
     return Code2;
   };
 

@@ -8,15 +8,15 @@
 </p>
 <p align="center">
   <a href="https://sip.qiaomu.ai/"><strong>官网 · Website</strong></a>　·　
-  <!-- sip:version --><a href="https://github.com/joeseesun/sip/releases/tag/v0.3.5">v0.3.5</a><!-- /sip:version -->　·　
+  <!-- sip:version --><a href="https://github.com/joeseesun/sip/releases/tag/v0.3.6">v0.3.6</a><!-- /sip:version -->　·　
   <a href="#english">English</a>　·　
   <a href="#从源码运行">从源码运行 · Build</a>　·　
   <a href="https://github.com/joeseesun/sip/issues">反馈 · Issues</a>
 </p>
 <p align="center">
   <strong>下载 · Download for Mac</strong>　
-  <a href="https://github.com/joeseesun/sip/releases/download/v0.3.5/Sip-macos-arm64.dmg"><strong>Apple Silicon ↓</strong></a>　·　
-  <a href="https://github.com/joeseesun/sip/releases/download/v0.3.5/Sip-macos-x86_64.dmg"><strong>Intel ↓</strong></a>
+  <a href="https://github.com/joeseesun/sip/releases/download/v0.3.6/Sip-macos-arm64.dmg"><strong>Apple Silicon ↓</strong></a>　·　
+  <a href="https://github.com/joeseesun/sip/releases/download/v0.3.6/Sip-macos-x86_64.dmg"><strong>Intel ↓</strong></a>
 </p>
 
 ![Sip 三栏阅读界面，左侧选择订阅，中间浏览文章，右侧阅读《我们为什么会重读一本书》](docs/images/workspace.webp)
@@ -34,7 +34,7 @@
 
 <!-- sip:notes -->
 
-[更新记录 · Release notes · v0.3.5](https://github.com/joeseesun/sip/releases/tag/v0.3.5) · [安装包校验 · SHA-256](https://github.com/joeseesun/sip/releases/tag/v0.3.5)
+[更新记录 · Release notes · v0.3.6](https://github.com/joeseesun/sip/releases/tag/v0.3.6) · [安装包校验 · SHA-256](https://github.com/joeseesun/sip/releases/tag/v0.3.6)
 
 <!-- /sip:notes -->
 
@@ -77,7 +77,7 @@
 
 ## 第一次打开 Sip
 
-在「关于本机」查看芯片或处理器。M 系列（macOS 14+）选 [Apple Silicon](https://github.com/joeseesun/sip/releases/download/v0.3.5/Sip-macos-arm64.dmg)，Intel 处理器选 [Intel](https://github.com/joeseesun/sip/releases/download/v0.3.5/Sip-macos-x86_64.dmg)。打开 DMG，把 Sip 拖进「应用程序」。
+在「关于本机」查看芯片或处理器。M 系列（macOS 14+）选 [Apple Silicon](https://github.com/joeseesun/sip/releases/download/v0.3.6/Sip-macos-arm64.dmg)，Intel 处理器选 [Intel](https://github.com/joeseesun/sip/releases/download/v0.3.6/Sip-macos-x86_64.dmg)。打开 DMG，把 Sip 拖进「应用程序」。
 
 打开「电子书架」，选《道德经》或 *Alice in Wonderland*。**随附的 6 本书可以离线读，无需配置 AI。** 使用本机转写前需下载模型。本机 Agent 也可能调用付费云服务。
 
@@ -160,7 +160,7 @@ Sip 自有代码使用 [AGPL-3.0-only](LICENSE)。第三方组件、字体、书
 
 ## English
 
-**Sip brings RSS, social feeds, Markdown folders, ebooks and podcasts into one native Mac app.** [Visit the website](https://sip.qiaomu.ai/) or download the DMG for [Apple Silicon](https://github.com/joeseesun/sip/releases/download/v0.3.5/Sip-macos-arm64.dmg) (macOS 14+) or [Intel](https://github.com/joeseesun/sip/releases/download/v0.3.5/Sip-macos-x86_64.dmg). Drag Sip to Applications. All six included books work offline without an AI key.
+**Sip brings RSS, social feeds, Markdown folders, ebooks and podcasts into one native Mac app.** [Visit the website](https://sip.qiaomu.ai/) or download the DMG for [Apple Silicon](https://github.com/joeseesun/sip/releases/download/v0.3.6/Sip-macos-arm64.dmg) (macOS 14+) or [Intel](https://github.com/joeseesun/sip/releases/download/v0.3.6/Sip-macos-x86_64.dmg). Drag Sip to Applications. All six included books work offline without an AI key.
 
 **Keep a few lines from a long read.** Turn an article or a podcast into illustrated cards. Review the quotes alongside the key points and export the cards you want to share.
 

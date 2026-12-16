@@ -1,5 +1,5 @@
 /**
- * [INPUT]: selection 提供工具位置和出处。WordCard 查词。appStore 保存金句。SipDialog 提供统一弹窗壳。
+ * [INPUT]: selection 提供工具位置和出处。WordCard 查词。appStore 保存金句并提供 unifiedSettings 双语翻译引擎配置。SipDialog 提供统一弹窗壳。
  * [OUTPUT]: SelectionBar、SelectionTranslation 和 SelectionSettings。
  * [POS]: 各阅读器只提供选文与专用动作。工具栏与更多菜单共用一份操作表。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -7,22 +7,23 @@
 import {Clipboard,cleanup,computed,effect,Scroll,signal,Text,View} from "nsh";
 import {Input} from "nsh/base";
 import {sipApi} from "../api/client";
-import {highlights,notify,openPosterForQuote,saveHighlight,vocabBook} from "../store/appStore";
+import {highlights,notify,openPosterForQuote,saveHighlight,unifiedSettings,vocabBook} from "../store/appStore";
 import {configuringTools,names,prefs,resetTools,tools,wordSource,type Passage,type Place,type Tool} from "../store/selection";
 import {englishTerm,openWordCard} from "./WordCard";
+import {isAnalyzableEnglishSentence,openSentenceAnalysis} from "./SentenceAnalysisDialog";
 import {SipButton} from "./SipButton";
 import {SipDialog} from "./SipDialog";
 import {SipSpinner} from "./SipArt";
 import {SIP_ACCENT} from "../utils/tokens";
 import {HIGHLIGHT_PALETTE} from "../utils/textHighlights";
-import {BookOpen,Bookmark,Copy,Ellipsis,Feather,Highlighter,Ico,ImageIcon,Languages,PenLine,RefreshCw,Settings,Volume2} from "./Icons";
+import {BookOpen,Bookmark,Copy,Ellipsis,Feather,GitBranch,Highlighter,Ico,ImageIcon,Languages,PenLine,RefreshCw,Settings,Volume2} from "./Icons";
 
 const ink="text-[#322F2B] dark:text-[#F1EDE7]";
 const accent="text-[#AC4708] dark:text-[#FFAA68]";
 const muted="text-[12px] leading-[19px] text-[#756F68] dark:text-[#B6B0A7]";
 const surface="bg-card border border-border";
 const hover="rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/[0.09] active:opacity-65";
-const icons={color:Highlighter,translate:Languages,quote:Bookmark,lookup:BookOpen,note:PenLine,ask:Feather,poster:ImageIcon,read:Volume2,copy:Copy};
+const icons={color:Highlighter,translate:Languages,analyze:GitBranch,quote:Bookmark,lookup:BookOpen,note:PenLine,ask:Feather,poster:ImageIcon,read:Volume2,copy:Copy};
 const places:Place[]=["bar","more","off"];
 const position={bar:"常用",more:"更多",off:"隐藏"};
 
@@ -72,7 +73,15 @@ async function translate(p:Passage,useExisting=false){
   pending.set(!translation());
   if(!pending())return;
   try{
-    const res=await sipApi.bookLookup({text:p.quote.quoteOrig,target:target(),engine:engine(),translateOnly:true});
+    const res=await sipApi.bookLookup({
+      text:p.quote.quoteOrig,
+      sentence:p.sentence,
+      passage:p.sentence,
+      bookTitle:p.quote.sourceTitle,
+      target:target(),
+      engine:engine(),
+      translateOnly:true,
+    });
     if(ticket===version)translation.set((res.translation||res.meaning||"").trim());
   }catch{
     // 保留原文，允许切换引擎或重试。
@@ -96,6 +105,20 @@ async function collect(p:Passage,kind:"quote"|"note"|"color",color="amber",note=
   }finally{saving.delete(key);}
 }
 
+function defaultSelectionEngine():"auto"|"microsoft"|"google"|"google2"|"yandex"|"deepl"|"ai"{
+  const sub=(unifiedSettings()?.subcast??{}) as Record<string,unknown>;
+  const bm=typeof sub.bilingualTranslateMode==="string"?sub.bilingualTranslateMode.trim():"";
+  if(bm==="google")return "auto";
+  if(bm==="auto"||bm==="llm"||bm==="ai")return "ai";
+  const bp=typeof sub.bilingualProvider==="string"?sub.bilingualProvider.trim():"";
+  if(bp)return "ai";
+  const tm=typeof sub.translateMode==="string"?sub.translateMode.trim():"";
+  if(tm==="google")return "auto";
+  const tp=typeof sub.translateProvider==="string"?sub.translateProvider.trim():"";
+  if(tp)return "ai";
+  return "auto";
+}
+
 export function selectionAction(id:Tool,a:Actions){
   if(!prefs[id].enabled())return;
   const p=a.passage(),q=p.quote;
@@ -108,8 +131,11 @@ export function selectionAction(id:Tool,a:Actions){
     a.close();openWordCard({...wordSource(p),choices:q.quoteOrig},sentence?"":term);return;
   }
   if(id==="translate"){
-    a.close();engine.set(p.engine??"auto");target.set(p.target||"zh-CN");
+    a.close();engine.set(p.engine??defaultSelectionEngine());target.set(p.target||"zh-CN");
     current.set(p);void translate(p,true);return;
+  }
+  if(id==="analyze"){
+    a.close();openSentenceAnalysis(p);return;
   }
   if(id==="poster"){
     a.close();openPosterForQuote({quoteOrig:q.quoteOrig,quoteZh:q.quoteZh||"",showTitle:q.sourceAuthor,
@@ -126,7 +152,7 @@ export function SelectionBar(p:Actions&{prefix:string;canLookup:boolean;inline?:
   cleanup(()=>{alive=false;});
   const panel=signal<Panel>(p.noteOpen?.()?"note":null),draft=signal(""),busy=signal(false);
   effect(()=>{if(p.noteOpen?.())panel.set("note");});
-  const visible=(id:Tool)=>id==="ask"?!!p.ask:id==="read"?!!p.read:id==="lookup"?p.canLookup:true;
+  const visible=(id:Tool)=>id==="ask"?!!p.ask:id==="read"?!!p.read:id==="lookup"?p.canLookup:id==="analyze"?isAnalyzableEnglishSentence(p.passage().quote.quoteOrig):true;
   const group=(place:Place)=>tools.filter(id=>visible(id)&&prefs[id].place()===place);
   const primary=computed(()=>group("bar")),extra=computed(()=>group("more"));
   function show(v:Panel){panel.set(v);p.hold?.(v!==null);}

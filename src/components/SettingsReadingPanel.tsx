@@ -38,6 +38,7 @@ import {
 } from "./Icons";
 import { SelectionSettings } from "./SelectionTools";
 import { SipButton } from "./SipButton";
+import { ENGLISH_LEVEL_OPTIONS } from "../utils/difficultWords";
 import { SubtitleStyleEditor } from "./SubtitleStyleEditor";
 
 export function SettingsReadingSection() {
@@ -451,6 +452,47 @@ export function SettingsReadingSection() {
           </View>
         </View>
 
+        <View class="flex-row flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
+          <View class="gap-0.5">
+            <Text class="text-[12.5px] text-muted-foreground">双语 AI 翻译风格</Text>
+            <Text class="text-[11px] text-muted-foreground/80">精翻模式采用「翻译即改写」去翻译腔内省校对</Text>
+          </View>
+          <View class="flex-row items-center gap-1 rounded-lg bg-muted p-0.5">
+            <Each
+              of={[
+                { id: "standard" as const, label: "标准译文" },
+                { id: "precision" as const, label: "精翻改写" },
+              ]}
+            >
+              {(opt) => {
+                const active = () => (s().bilingualTranslateStyle ?? "standard") === opt().id;
+                return (
+                  <View
+                    onPress={() => void updateSipTypography({ bilingualTranslateStyle: opt().id })}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class={
+                      active()
+                        ? "rounded-md bg-card border border-border px-2.5 py-1"
+                        : "rounded-md border border-transparent px-2.5 py-1 hover:opacity-85 active:opacity-75"
+                    }
+                  >
+                    <Text
+                      class={
+                        active()
+                          ? "text-[11.5px] font-medium text-foreground"
+                          : "text-[11.5px] text-muted-foreground"
+                      }
+                    >
+                      {opt().label}
+                    </Text>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
+
         {/* Live Bilingual Style & Order Preview */}
         {(() => {
           const mode = () => s().bilingualDefaultMode ?? (s().autoBilingual ? "bilingual" : "orig");
@@ -532,6 +574,44 @@ export function SettingsReadingSection() {
             </View>
           );
         })()}
+
+        <View class="pt-2 border-t border-border gap-2">
+          <View class="gap-0.5">
+            <Text class="text-[12.5px] text-muted-foreground">英文难词标注与生词回显（100% 离线本地词典）</Text>
+            <Text class="text-[11px] text-muted-foreground/80">
+              {ENGLISH_LEVEL_OPTIONS.find((o) => o.id === (s().englishLevel ?? "off"))?.desc ?? ""}
+            </Text>
+          </View>
+          <View class="flex-row flex-wrap gap-1.5">
+            <Each of={ENGLISH_LEVEL_OPTIONS}>
+              {(opt) => {
+                const active = () => (s().englishLevel ?? "off") === opt().id;
+                return (
+                  <View
+                    onPress={() => void updateSipTypography({ englishLevel: opt().id })}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class={
+                      active()
+                        ? "rounded-lg bg-card border border-sip-accent/60 px-2.5 py-1"
+                        : "rounded-lg bg-muted/70 border border-transparent px-2.5 py-1 hover:opacity-85 active:opacity-75"
+                    }
+                  >
+                    <Text
+                      class={
+                        active()
+                          ? "text-[11.5px] font-medium text-sip-accent"
+                          : "text-[11.5px] text-muted-foreground"
+                      }
+                    >
+                      {opt().label}
+                    </Text>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
 
         <View class="pt-3 border-t border-border gap-2">
           <Text class="text-[13px] font-semibold text-foreground">视频字幕颜色与样式</Text>

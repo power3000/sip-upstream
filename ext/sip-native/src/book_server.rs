@@ -17,6 +17,7 @@ const ENGINE_HTML: &[u8] = include_bytes!("../assets/book-engine/index.html");
 const ENGINE_JS_GZ: &[u8] = include_bytes!("../assets/book-engine/book-engine.js.gz");
 const ENGINE_CSS: &[u8] = include_bytes!("../assets/book-engine/book-engine.css");
 const JOKA_JS_GZ: &[u8] = include_bytes!("../assets/sip-joka.js.gz");
+const INFOGRAPHIC_JS_GZ: &[u8] = include_bytes!("../assets/infographic.min.js.gz");
 pub(crate) const SIP_LOGO_PNG: &[u8] = include_bytes!("../../../assets/sip-logo.png");
 
 const MAC_SAFARI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
@@ -787,6 +788,16 @@ async fn handle_conn(
         }
         "/engine/book-engine.css" => {
             return write_bytes_response(&mut stream, "200 OK", "text/css; charset=utf-8", ENGINE_CSS, "").await;
+        }
+        "/engine/infographic.min.js" => {
+            return write_precompressed_response(
+                &mut stream,
+                accepts_gzip,
+                "application/javascript; charset=utf-8",
+                INFOGRAPHIC_JS_GZ,
+                "Cache-Control: public, max-age=31536000, immutable\r\n",
+            )
+            .await;
         }
         "/yt-embed" => {
             let vid = parse_query_param(query, "v").unwrap_or_default();

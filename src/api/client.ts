@@ -6,6 +6,7 @@
  */
 import { SipEngine } from "sip-native";
 import type {
+  ActivityHistoryRecord,
   AgentModelOption,
   AgentPoolStatus,
   AmbientConnection,
@@ -56,6 +57,9 @@ import type {
   RecommendFeedPayload,
   RemoteModelInfo,
   RssArticle,
+  ScannedWordItem,
+  SentenceAnalysisResult,
+  WordMemoryTipsResult,
   RssPreviewResult,
   SocialConfigStatus,
   SocialPreviewResult,
@@ -130,6 +134,32 @@ export const sipApi = {
     }>("/bootstrap"),
 
   tasks: () => rpc<{ tasks: TaskStatus[] }>("/tasks"),
+
+  activityHistory: (limit = 100) =>
+    rpc<{ items: ActivityHistoryRecord[]; hasOutputFiles?: boolean }>(
+      "/activity/history",
+      { limit }
+    ),
+
+  upsertActivityHistory: (record: ActivityHistoryRecord) =>
+    rpc<{ ok: boolean }>(
+      "/activity/upsert",
+      record as unknown as Record<string, unknown>
+    ),
+
+  clearCompletedActivityHistory: () =>
+    rpc<{ ok: boolean; deleted?: number }>("/activity/clear-completed"),
+
+  rescanActivityHistory: (limit = 100) =>
+    rpc<{ added: number; items: ActivityHistoryRecord[] }>("/activity/rescan", {
+      limit,
+    }),
+
+  openActivityOutputs: (kind?: "video" | "image" | "all") =>
+    rpc<{ ok: boolean; path?: string }>(
+      "/activity/open-outputs",
+      kind ? { kind } : {}
+    ),
 
   readAiStream: (key: string, offset?: number) =>
     rpc<{
@@ -561,7 +591,8 @@ export const sipApi = {
     reset = false,
     providerId?: string,
     model?: string,
-    streamKey?: string
+    streamKey?: string,
+    allowNotesFallback = false
   ) =>
     rpc<{ answer: string; chat: ChatTurn[] }>("/media/ask", {
       id,
@@ -570,6 +601,7 @@ export const sipApi = {
       providerId,
       model,
       streamKey,
+      allowNotesFallback,
     }),
 
   // ── OAuth One-Click Login (ChatGPT SIWC / TokenDance / OpenRouter) ─────────
@@ -595,6 +627,7 @@ export const sipApi = {
   // ── Conversational Image Generation ────────────────────────────────────────
   generateChatImage: (payload: {
     prompt: string;
+    requestId?: string;
     providerId?: string;
     model?: string;
     aspectRatio?: string;
@@ -761,6 +794,31 @@ export const sipApi = {
 
   getWordAtlasSfx: (name: WordAtlasSfxName) =>
     rpc<{ filePath: string; name: string }>("/vocab/atlas/sfx", { name }),
+
+  scanDifficultWords: (text: string, level: string) =>
+    rpc<{ words: ScannedWordItem[]; knownCount: number }>("/study/scan-words", { text, level }),
+
+  listKnownWords: () =>
+    rpc<{ words: string[]; count: number }>("/study/known-words"),
+
+  addKnownWord: (word: string) =>
+    rpc<{ ok: boolean; lemma: string; count: number }>("/study/known-words/add", { word }),
+
+  removeKnownWord: (word: string) =>
+    rpc<{ ok: boolean; count: number }>("/study/known-words/remove", { word }),
+
+  analyzeSentence: (payload: {
+    sentence: string;
+    context?: string;
+    title?: string;
+    force?: boolean;
+  }) => rpc<SentenceAnalysisResult>("/study/analyze-sentence", payload),
+
+  getWordMemoryTips: (payload: {
+    word: string;
+    sentence?: string;
+    force?: boolean;
+  }) => rpc<WordMemoryTipsResult>("/study/word-tips", payload),
 
   addVocabWord: (payload: {
     word: string;
@@ -948,6 +1006,7 @@ export const sipApi = {
     translateOnly?: boolean;
     text: string;
     sentence?: string;
+    passage?: string;
     bookTitle?: string;
     target?: string;
     engine?: "auto" | "microsoft" | "google" | "google2" | "yandex" | "deepl" | "ai";
@@ -1203,6 +1262,32 @@ export const sipApi = {
   pickLocalFolder: (prompt?: string) =>
     rpc<{ path: string | null }>("/obsidian/pick-folder", { prompt }),
 
+  // ── 外部链接抓取为本地图文 Markdown ──
+  getClipFolder: () =>
+    rpc<{ folderPath: string; isDefault: boolean }>("/clip/folder/get"),
+
+  setClipFolder: (folderPath: string) =>
+    rpc<{
+      folderPath: string;
+      isDefault: boolean;
+      source: ObsidianSource;
+      sources: ObsidianSource[];
+    }>("/clip/folder/set", { folderPath }),
+
+  clipUrlToFolder: (url: string) =>
+    rpc<{
+      ok: boolean;
+      title: string;
+      url: string;
+      engine: string;
+      filePath: string;
+      folderPath: string;
+      imageCount: number;
+      source: ObsidianSource;
+      sources: ObsidianSource[];
+      article?: RssArticle | null;
+    }>("/clip/url-to-folder", { url }),
+
   listObsidianSources: () =>
     rpc<{ sources: ObsidianSource[]; revision: number }>("/obsidian/sources"),
 
@@ -1225,7 +1310,7 @@ export const sipApi = {
       sources: ObsidianSource[];
     }>("/obsidian/source/scan", { sourceId }),
 
-  updateLocalFolder: (payload: Pick<ObsidianSource, "id" | "name" | "writebackMode">) =>
+  updateLocalFolder: (payload: Pick<ObsidianSource, "id" | "name" | "writebackMode"> & { folderPath?: string }) =>
     rpc<{ sources: ObsidianSource[] }>("/obsidian/source/update", payload),
 
   setObsidianSourceGroup: (id: string, group: string) =>

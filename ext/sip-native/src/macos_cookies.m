@@ -227,11 +227,19 @@ void sip_free_cstr(char *ptr) {
 
 @end
 
-char *sip_wk_fetch_page_json(const char *url_cstr, const char *js_expr_cstr, int timeout_ms) {
+char *sip_wk_fetch_page_with_script(
+    const char *url_cstr,
+    const char *bootstrap_js_cstr,
+    const char *js_expr_cstr,
+    int timeout_ms
+) {
     if (!url_cstr || !js_expr_cstr || url_cstr[0] == '\0' || js_expr_cstr[0] == '\0' || [NSThread isMainThread]) {
         return strdup("");
     }
     NSString *urlStr = [NSString stringWithUTF8String:url_cstr];
+    NSString *bootStr = (bootstrap_js_cstr && bootstrap_js_cstr[0] != '\0')
+        ? [NSString stringWithUTF8String:bootstrap_js_cstr]
+        : nil;
     NSString *jsStr = [NSString stringWithUTF8String:js_expr_cstr];
     NSURL *targetUrl = [NSURL URLWithString:urlStr];
     if (!targetUrl || !jsStr) {
@@ -246,6 +254,13 @@ char *sip_wk_fetch_page_json(const char *url_cstr, const char *js_expr_cstr, int
         @autoreleasepool {
             WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
             cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+            if (bootStr && bootStr.length > 0) {
+                WKUserScript *script = [[WKUserScript alloc]
+                    initWithSource:bootStr
+                     injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                  forMainFrameOnly:YES];
+                [cfg.userContentController addUserScript:script];
+            }
             WKWebView *wv = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 900) configuration:cfg];
             wv.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Safari/605.1.15";
 
@@ -288,4 +303,8 @@ char *sip_wk_fetch_page_json(const char *url_cstr, const char *js_expr_cstr, int
         }
     });
     return outCStr ? outCStr : strdup("");
+}
+
+char *sip_wk_fetch_page_json(const char *url_cstr, const char *js_expr_cstr, int timeout_ms) {
+    return sip_wk_fetch_page_with_script(url_cstr, NULL, js_expr_cstr, timeout_ms);
 }

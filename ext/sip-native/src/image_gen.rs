@@ -1,18 +1,83 @@
 /**
- * [INPUT]: depends on state::SipState, subcast_core::{agents, llm, settings}, reqwest, tokio::process::Command, base64, serde_json, chrono
- * [OUTPUT]: exports generate_chat_image, fetch_image_models, map_aspect_ratio_to_size
- * [POS]: Multi-engine conversational image generation module inside ext/sip-native supporting OpenAI-compatible /images/generations (Volcengine Ark Seedream, self-hosted Jimeng API, OpenAI, SiliconFlow), Codex app-server built-in imageGeneration, and Google Gemini native image output
+ * [INPUT]: depends on state::SipState, subcast_core::{agents, llm, settings}, reqwest, tokio::process::Command, tokio::sync::Notify, once_cell, base64, serde_json, chrono
+ * [OUTPUT]: exports generate_chat_image, cancel_image_job, fetch_image_models, map_aspect_ratio_to_size
+ * [POS]: Multi-engine conversational image generation module inside ext/sip-native supporting OpenAI-compatible /images/generations (Volcengine Ark Seedream, self-hosted Jimeng API, OpenAI, SiliconFlow), Codex app-server built-in imageGeneration, Google Gemini native image output, and cooperative cancellation
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 use crate::state::SipState;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
+use once_cell::sync::Lazy;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subcast_core::{llm, settings};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Notify;
+
+struct ImageCancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl ImageCancelToken {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+static IMAGE_CANCEL_TOKENS: Lazy<StdMutex<HashMap<String, Arc<ImageCancelToken>>>> =
+    Lazy::new(|| StdMutex::new(HashMap::new()));
+
+struct ImageCancelGuard(Option<String>);
+
+impl Drop for ImageCancelGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            if let Ok(mut map) = IMAGE_CANCEL_TOKENS.lock() {
+                map.remove(&id);
+            }
+        }
+    }
+}
+
+pub fn cancel_image_job(request_id: &str) -> bool {
+    let rid = request_id.trim();
+    if rid.is_empty() {
+        return false;
+    }
+    if let Ok(map) = IMAGE_CANCEL_TOKENS.lock() {
+        if let Some(token) = map.get(rid) {
+            token.cancel();
+            return true;
+        }
+    }
+    false
+}
 
 pub fn map_aspect_ratio_to_size(ratio: &str, provider_id: &str) -> &'static str {
     let is_ark_or_jimeng = matches!(provider_id, "doubao" | "image-custom");
@@ -524,6 +589,7 @@ async fn generate_codex_builtin(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("无法启动 Codex app-server ({})", bin.display()))?;
 
@@ -707,6 +773,113 @@ async fn generate_codex_builtin(
     result
 }
 
+fn should_enhance_image_prompt(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() >= 90 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for kw in [
+        "信息图", "图解", "概念图", "架构图", "流程图", "示意图", "思维导图",
+        "海报", "封面", "配图", "文章", "核心内容", "核心观点", "总结",
+        "infographic", "diagram", "poster", "cover",
+    ] {
+        if lower.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight Visual Metaphor & Infographic Prompt Director (inspired by Seedream / GPT-Image
+/// open-source prompt enhancers). Compresses raw article excerpts or abstract requests into a
+/// clean, engine-tailored visual brief with double-quoted Chinese copy and strict character caps.
+/// Falls back transparently to `raw_prompt` on any timeout or error.
+async fn enhance_image_prompt(
+    state: &SipState,
+    raw_prompt: &str,
+    provider_id: &str,
+    aspect_ratio: &str,
+) -> String {
+    if !should_enhance_image_prompt(raw_prompt) {
+        return raw_prompt.to_string();
+    }
+    let Ok(resolved) = subcast_core::settings::resolve_chat_provider(&state.subcast, None, None)
+        .or_else(|_| subcast_core::settings::resolve_guide_provider(&state.subcast, None, None))
+    else {
+        return raw_prompt.to_string();
+    };
+    let mut fast_provider = resolved.provider.clone();
+    if fast_provider.effort.is_some() {
+        fast_provider.effort = Some("low".to_string());
+    }
+
+    let engine_hint = match provider_id {
+        "doubao" | "image-custom" => {
+            "目标引擎为 Seedream / 即梦：请用流畅紧凑的自然中文描述（120~240字），核心主体放最前，严禁堆砌英文标签；所有要绘制在画面中的中文标题与短标签必须用英文双引号 \"...\" 精确包住。"
+        }
+        "cli-codex" | "openai" => {
+            "目标引擎为 GPT-Image / Codex 内置生图：请明确空间构图分区、网格留白边界与层级对比，所有画面文字用双引号 \"...\" 精确给出，强调杂志级中文排版的清晰可读性。"
+        }
+        "google-gemini" => {
+            "目标引擎为 Google Gemini 原生多模态生图：请强调整洁的前景/主体/背景分层、实体物理视觉隐喻与高对比度双引号中文标题。"
+        }
+        _ => {
+            "请输出清晰、具象、高审美的信息图/配图描述，画面内中文文字用双引号 \"...\" 精确包住。"
+        }
+    };
+
+    let system = format!(
+        r#"你是顶级的视觉隐喻架构师与信息图生图提示词导演（精通编辑杂志风、瑞士网格与中文视觉排版）。
+你的任务是把用户的需求（及可能附带的文章/播客/书籍正文摘录）浓缩成**一段可直接发给生图模型的高品质最终提示词**。
+
+【核心规则】：
+1. {engine_hint}
+2. **视觉隐喻优先**：把抽象观点转化为 1 个具象、令人眼前一亮的物理/空间隐喻（如精密玻璃齿轮、悬浮杂志卡片、等距微缩实验室、光束分流棱镜），绝不画枯燥的纯文字 PPT。
+3. **严格控字防乱码**：
+   - 画面主标题严格控制在 **6~12 个汉字**，用 `"..."` 包住；
+   - 最多 **3~4 个核心节点短标签**，每个标签 **4~8 个汉字**，用 `"..."` 包住；
+   - 绝对不要把大段散文、长句子或网址塞进画面！
+4. **构图与留白**：明确画幅比例 {aspect_ratio}、构图骨架（如 Bento 网格 / 左右对比 / 阶梯演进 / 中心放射），强制 **≥ 30% 呼吸留白**、温润浅米白或高级深炭灰纸感底色、单一强调色点缀（如焦糖橙或宝石青）。
+5. **只输出最终给生图模型的纯文本提示词本身**，不要输出标题、解释、Markdown 围栏或多余客套。"#
+    );
+
+    let clipped: String = raw_prompt.chars().take(2400).collect();
+    let msgs = [llm::Message {
+        role: "user".to_string(),
+        content: format!("请将以下生图需求与素材提炼为最终生图提示词：\n\n{clipped}"),
+    }];
+    let req_id = format!("img-prompt-dir:{}", rand_u32());
+    let sink = state.stream_sink(None);
+    let res = tokio::time::timeout(
+        Duration::from_secs(22),
+        subcast_core::ops::llm_chat(
+            &state.subcast,
+            &req_id,
+            &fast_provider,
+            &system,
+            &msgs,
+            Some(700),
+            Some(false),
+            Some(false),
+            &sink,
+        ),
+    )
+    .await;
+
+    match res {
+        Ok(Ok(enhanced)) => {
+            let clean = enhanced.trim().trim_matches('`').trim();
+            if clean.chars().count() >= 24 {
+                clean.to_string()
+            } else {
+                raw_prompt.to_string()
+            }
+        }
+        _ => raw_prompt.to_string(),
+    }
+}
+
 pub async fn generate_chat_image(state: &SipState, payload: &Value) -> Result<Value> {
     let raw_prompt = payload["prompt"]
         .as_str()
@@ -742,65 +915,100 @@ pub async fn generate_chat_image(state: &SipState, payload: &Value) -> Result<Va
 
     let out_dir = generated_images_dir(state)?;
     let started = Instant::now();
-
-    let (path, revised) = if provider_id == "cli-codex" {
-        generate_codex_builtin(raw_prompt, &aspect_ratio, Some(&model), &out_dir).await?
-    } else if provider_id == "google-gemini" {
-        let key = resolve_image_api_key("google-gemini")
-            .ok_or_else(|| anyhow!("请先在「设置 → AI 模型」中配置 Google Gemini API Key"))?;
-        generate_gemini_native(state, &key, &model, raw_prompt, &aspect_ratio, &out_dir).await?
-    } else {
-        let base_url = if provider_id == "image-custom" {
-            payload["baseUrl"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    subcast["imageCustomBaseUrl"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                })
-                .ok_or_else(|| anyhow!("请先在「设置 → AI 场景 → 对话生图」填写自定义生图 API 地址"))?
-        } else {
-            subcast["providers"][&provider_id]["baseUrl"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    settings::PROVIDER_PRESETS
-                        .iter()
-                        .find(|p| p.id == provider_id)
-                        .map(|p| p.base_url.to_string())
-                        .filter(|s| !s.is_empty())
-                })
-                .ok_or_else(|| anyhow!("未找到生图服务商 {provider_id} 的接口地址"))?
-        };
-        let key = resolve_image_api_key(&provider_id);
-        if key.is_none() && provider_id != "image-custom" {
-            return Err(anyhow!(
-                "请先在「设置 → AI 模型」为 {provider_id} 配置 API Key"
-            ));
+    let request_id = payload["requestId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let cancel_token = request_id.as_ref().map(|rid| {
+        let token = ImageCancelToken::new();
+        if let Ok(mut map) = IMAGE_CANCEL_TOKENS.lock() {
+            map.insert(rid.clone(), Arc::clone(&token));
         }
-        generate_openai_compat(
-            state,
-            &provider_id,
-            &base_url,
-            key.as_deref(),
-            &model,
-            raw_prompt,
-            &aspect_ratio,
-            &out_dir,
-        )
-        .await?
+        token
+    });
+    let _cancel_guard = ImageCancelGuard(request_id);
+
+    let run_generation = async {
+        let effective_prompt = enhance_image_prompt(state, raw_prompt, &provider_id, &aspect_ratio).await;
+
+        let (path, revised) = if provider_id == "cli-codex" {
+            generate_codex_builtin(&effective_prompt, &aspect_ratio, Some(&model), &out_dir).await?
+        } else if provider_id == "google-gemini" {
+            let key = resolve_image_api_key("google-gemini")
+                .ok_or_else(|| anyhow!("请先在「设置 → AI 模型」中配置 Google Gemini API Key"))?;
+            generate_gemini_native(state, &key, &model, &effective_prompt, &aspect_ratio, &out_dir).await?
+        } else {
+            let base_url = if provider_id == "image-custom" {
+                payload["baseUrl"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        subcast["imageCustomBaseUrl"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    })
+                    .ok_or_else(|| anyhow!("请先在「设置 → AI 场景 → 对话生图」填写自定义生图 API 地址"))?
+            } else {
+                subcast["providers"][&provider_id]["baseUrl"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        settings::PROVIDER_PRESETS
+                            .iter()
+                            .find(|p| p.id == provider_id)
+                            .map(|p| p.base_url.to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .ok_or_else(|| anyhow!("未找到生图服务商 {provider_id} 的接口地址"))?
+            };
+            let key = resolve_image_api_key(&provider_id);
+            if key.is_none() && provider_id != "image-custom" {
+                return Err(anyhow!(
+                    "请先在「设置 → AI 模型」为 {provider_id} 配置 API Key"
+                ));
+            }
+            generate_openai_compat(
+                state,
+                &provider_id,
+                &base_url,
+                key.as_deref(),
+                &model,
+                &effective_prompt,
+                &aspect_ratio,
+                &out_dir,
+            )
+            .await?
+        };
+        Ok::<(PathBuf, Option<String>), anyhow::Error>((path, revised))
+    };
+
+    let (path, revised) = tokio::select! {
+        res = run_generation => res?,
+        _ = async {
+            if let Some(ref token) = cancel_token {
+                token.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            return Err(anyhow!("已停止生图"));
+        }
     };
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let path_str = path.to_string_lossy().to_string();
-    let file_url = format!("file://{path_str}");
+    let encoded_path = path_str
+        .replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29");
+    let file_url = format!("file://{encoded_path}");
     let alt = raw_prompt
         .chars()
         .take(36)
@@ -854,5 +1062,20 @@ mod tests {
             "id": "deepseek-v4-1-flash",
             "modalities": { "output_modalities": ["text"] }
         })));
+    }
+
+    #[test]
+    fn cancels_registered_image_job_token() {
+        let rid = "test-image-cancel-token";
+        let token = ImageCancelToken::new();
+        {
+            let mut map = IMAGE_CANCEL_TOKENS.lock().unwrap();
+            map.insert(rid.to_string(), Arc::clone(&token));
+        }
+        let _guard = ImageCancelGuard(Some(rid.to_string()));
+        assert!(!token.is_cancelled());
+        assert!(cancel_image_job(rid));
+        assert!(token.is_cancelled());
+        assert!(!cancel_image_job("nonexistent-image-job"));
     }
 }

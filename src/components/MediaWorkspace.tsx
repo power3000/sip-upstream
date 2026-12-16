@@ -5,7 +5,7 @@
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { StudyDialog } from "./StudyDialog";
-import { wordCardVisible } from "./WordCard";
+import { LookupSentence, wordCardsEnabled, wordCardVisible, type WordSource } from "./WordCard";
 import { listeningSession } from "../store/listening";
 import { timedLines,upNext,pane,editLine,playhead,findTick,finding,loopLine } from "../store/study";
 import { Popup, popupAnchor } from "./Popup";
@@ -624,13 +624,15 @@ export function MediaWorkspace() {
     );
     const t = currentTime();
     if (!det || !segs || segs.length === 0) {
-      return isTranscribing ? { isLive: false, inGap: true, orig: "", zh: null, zhLines: [] as string[], zhCompact: false } : null;
+      return isTranscribing
+        ? { isLive: false, inGap: true, orig: "", zh: null, zhLines: [] as string[], zhCompact: false, segText: "", fullZh: undefined as string | undefined, start: 0, end: 0 }
+        : null;
     }
     const idx = activeSegmentIndex();
     if (idx < 0 && t > 0) {
       const heard = segs.reduce((m, s) => Math.max(m, s.end), 0);
       if (isTranscribing && isLiveGap(segs, heard, t)) {
-        return { isLive: false, inGap: true, orig: "", zh: null, zhLines: [] as string[], zhCompact: false };
+        return { isLive: false, inGap: true, orig: "", zh: null, zhLines: [] as string[], zhCompact: false, segText: "", fullZh: undefined as string | undefined, start: 0, end: 0 };
       }
       return null;
     }
@@ -650,7 +652,22 @@ export function MediaWorkspace() {
       zh: zhPiece,
       zhLines: wrapped.lines,
       zhCompact: wrapped.compact,
+      segText: seg.text,
+      fullZh: rawZh ?? undefined,
+      start: seg.start,
+      end: seg.end,
     };
+  });
+
+  // 仿 SubCast SubtitleLine：词卡打开时冻结当前画面字幕，防止字幕滚动消失。
+  let heldSubtitle: ReturnType<typeof liveSubtitle> = null;
+  const displaySubtitle = computed(() => {
+    const live = liveSubtitle();
+    if (!wordCardVisible()) {
+      heldSubtitle = live;
+      return live;
+    }
+    return heldSubtitle ?? live;
   });
 
   function withStreamTimeout<T>(promise:Promise<T>,videoId:string,ms=35_000):Promise<T>{
@@ -1214,25 +1231,25 @@ export function MediaWorkspace() {
     }
   }
 
-  /** Renders live bilingual subtitle overlay directly over the bottom of the video frame */
+  /** Renders live bilingual subtitle overlay directly over the bottom of the video frame (SubCast-style clickable words) */
   function InVideoSubtitleOverlay() {
     const subLook = () => companionPrefs().subtitleLook ?? "box";
     const zhHex = () => normalizeSubColor(companionPrefs().subtitleZhColor) ?? "#ffffff";
     const origHex = () =>
       normalizeSubColor(companionPrefs().subtitleOrigColor) ??
-      (zhFirst() && Boolean(liveSubtitle()?.zh) ? "rgba(255, 255, 255, 0.82)" : "#ffffff");
+      (zhFirst() && Boolean(displaySubtitle()?.zh) ? "rgba(255, 255, 255, 0.82)" : "#ffffff");
     const outlineShadow = () =>
       subLook() === "outline" ? "0 1px 4px rgba(0,0,0,0.92), 0 0 8px rgba(0,0,0,0.75)" : undefined;
 
     const renderZhBlock = () => {
-      const sub = liveSubtitle();
+      const sub = displaySubtitle();
       if (!sub || !sub.zhLines.length) return null;
       const baseSz = zhFirst()
         ? (mediaFullscreen() ? subFontSize() + 6 : subFontSize())
         : (mediaFullscreen() ? subFontSize() + 4 : Math.max(12, subFontSize() - 1));
       const sz = sub.zhCompact ? Math.max(11, baseSz - 2) : baseSz;
       return (
-        <View class="items-center">
+        <View class="items-center" style={{ pointerEvents: "none" }}>
           <Each of={sub.zhLines}>
             {(line) => (
               <Text
@@ -1254,10 +1271,11 @@ export function MediaWorkspace() {
     };
 
     return (
-      <If when={videoOverlayOn() && Boolean(liveSubtitle())}>
+      <If when={videoOverlayOn() && Boolean(displaySubtitle())}>
         <View
-          class="pointer-events-none absolute left-4 right-4 items-center"
+          class="absolute left-4 right-4 items-center"
           style={{
+            pointerEvents: "box-none",
             bottom: mediaFullscreen()
               ? surface.visible()
                 ? 84
@@ -1267,54 +1285,96 @@ export function MediaWorkspace() {
           }}
         >
           <If
-            when={liveSubtitle()?.inGap}
+            when={displaySubtitle()?.inGap}
             else={
               <View
                 class={subLook() === "box" ? "rounded-xl px-4 py-2 items-center gap-0.5" : "px-3 py-1 items-center gap-0.5"}
                 style={{
+                  pointerEvents: "auto",
                   backgroundColor: subLook() === "box" ? "rgba(12, 11, 10, 0.78)" : "transparent",
                   maxWidth: mediaFullscreen() ? 860 : 620,
                 }}
               >
-                <If when={zhFirst() && subMode() !== "en" && Boolean(liveSubtitle()?.zh)}>
+                <If when={zhFirst() && subMode() !== "en" && Boolean(displaySubtitle()?.zh)}>
                   {renderZhBlock()}
                 </If>
-                <If when={(subMode() !== "zh" || !liveSubtitle()?.zh) && Boolean(liveSubtitle()?.orig)}>
+                <If when={(subMode() !== "zh" || !displaySubtitle()?.zh) && Boolean(displaySubtitle()?.orig)}>
                   {(() => {
-                    const origTxt = liveSubtitle()!.orig;
-                    const isEn = isNonChineseText(origTxt);
-                    const baseOrigSize =
-                      zhFirst() && Boolean(liveSubtitle()?.zh)
-                        ? mediaFullscreen()
-                          ? subFontSize() + 2
-                          : Math.max(12, subFontSize() - 2)
-                        : mediaFullscreen()
-                          ? subFontSize() + 5
-                          : subFontSize();
-                    const finalOrigSize = isEn
-                      ? resolveEnglishFontSize(baseOrigSize, sipSettings().englishFontSizeOffset, 11, 32)
-                      : baseOrigSize;
+                    const origTxt = () => displaySubtitle()?.orig ?? "";
+                    const isEn = () => isNonChineseText(origTxt());
+                    const finalOrigSize = () => {
+                      const sub = displaySubtitle();
+                      const base =
+                        zhFirst() && Boolean(sub?.zh)
+                          ? mediaFullscreen()
+                            ? subFontSize() + 2
+                            : Math.max(12, subFontSize() - 2)
+                          : mediaFullscreen()
+                            ? subFontSize() + 5
+                            : subFontSize();
+                      return isEn()
+                        ? resolveEnglishFontSize(base, sipSettings().englishFontSizeOffset, 11, 32)
+                        : base;
+                    };
+                    const lineHeight = () => Math.round(finalOrigSize() * 1.4);
+                    const fontFamily = () => (isEn() ? activeEnglishFontFamily() : activeFontFamily());
+                    const fontWeight = () => (zhFirst() && Boolean(displaySubtitle()?.zh) ? "400" : "500") as "400" | "500";
+                    const canClickWords = () =>
+                      wordCardsEnabled() && Boolean(activeEpisodeDetail()?.episode) && /[A-Za-z]/.test(origTxt());
+                    const wordSrc = (): WordSource => {
+                      const sub = displaySubtitle();
+                      const detail = activeEpisodeDetail()!;
+                      const ep = detail.episode;
+                      return {
+                        sentence: sub?.segText || origTxt(),
+                        sentenceZh: sub?.fullZh,
+                        episodeId: ep.id,
+                        episodeTitle: ep.title,
+                        showTitle: detail.show?.title || ep.showTitle || "",
+                        start: sub?.start ?? 0,
+                        end: sub?.end ?? 0,
+                      };
+                    };
                     return (
-                      <Text
-                        class={
-                          zhFirst() && Boolean(liveSubtitle()?.zh)
-                            ? "text-center"
-                            : "font-medium text-center"
+                      <If
+                        when={canClickWords()}
+                        else={
+                          <Text
+                            class={
+                              zhFirst() && Boolean(displaySubtitle()?.zh)
+                                ? "text-center"
+                                : "font-medium text-center"
+                            }
+                            style={{
+                              color: origHex(),
+                              fontFamily: fontFamily(),
+                              fontSize: finalOrigSize(),
+                              lineHeight: lineHeight(),
+                              textShadow: outlineShadow(),
+                            }}
+                          >
+                            {origTxt()}
+                          </Text>
                         }
-                        style={{
-                          color: origHex(),
-                          fontFamily: isEn ? activeEnglishFontFamily() : activeFontFamily(),
-                          fontSize: finalOrigSize,
-                          lineHeight: Math.round(finalOrigSize * 1.4),
-                          textShadow: outlineShadow(),
-                        }}
                       >
-                        {origTxt}
-                      </Text>
+                        <LookupSentence
+                          testID="video-subtitle-words"
+                          text={origTxt()}
+                          source={wordSrc()}
+                          selectable={false}
+                          fontSize={finalOrigSize()}
+                          lineHeight={lineHeight()}
+                          fontWeight={fontWeight()}
+                          family={fontFamily()}
+                          color={origHex()}
+                          textAlign="center"
+                          textShadow={outlineShadow()}
+                        />
+                      </If>
                     );
                   })()}
                 </If>
-                <If when={!zhFirst() && subMode() !== "en" && Boolean(liveSubtitle()?.zh)}>
+                <If when={!zhFirst() && subMode() !== "en" && Boolean(displaySubtitle()?.zh)}>
                   {renderZhBlock()}
                 </If>
               </View>
@@ -1322,7 +1382,7 @@ export function MediaWorkspace() {
           >
             <View
               class="rounded-full px-3.5 py-1 flex-row items-center gap-1.5"
-              style={{ backgroundColor: "rgba(12, 11, 10, 0.72)" }}
+              style={{ pointerEvents: "none", backgroundColor: "rgba(12, 11, 10, 0.72)" }}
             >
               <SipSpinner size={11} color="#F59E56" trackColor="rgba(255,255,255,0.22)" />
               <Text class="text-[12px] text-white/90">识别中…</Text>

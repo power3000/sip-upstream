@@ -62,10 +62,13 @@ function choose(folder: string) {
   const clean = folder.replace(/\/+$/, "");
   error.set("");
   if (!clean) { error.set("请选择保存文章的文件夹"); return; }
-  const existing = obsidianSources().find(s => s.folderPath === clean);
+  const editingId = editing()?.id;
+  const existing = obsidianSources().find(s => s.folderPath === clean && s.id !== editingId);
   if (existing) { error.set(`已订阅「${existing.name}」`); return; }
   path.set(clean);
-  name.set(clean.split("/").pop() ?? "");
+  if (!editingId || !name().trim()) {
+    name.set(clean.split("/").pop() ?? "");
+  }
 }
 
 async function browse() {
@@ -88,7 +91,7 @@ async function save() {
     if (src && removing()) {
       if (!await unmountObsidianSource(src.id)) { error.set("取消订阅失败，请重试"); return; }
     } else if (src) {
-      await editLocalFolder({ id:src.id, name:name().trim(), writebackMode:write() ? "managed_block" : "readonly" });
+      await editLocalFolder({ id:src.id, name:name().trim(), writebackMode:write() ? "managed_block" : "readonly", folderPath: path() });
     } else {
       await addLocalFolder(path(), name().trim());
     }
@@ -171,7 +174,12 @@ export function LocalFolderDialog() {
             <Text class={hint}>在 Sip 中显示为</Text>
             <Input testID="folder-name" value={name()} placeholder="文件夹名称" onChange={e=>name.set(e.value)}
               class="rounded-lg px-3 py-2 border border-border text-[13px] text-foreground"/>
-            <Text class={hint}>{path()}</Text>
+            <View class="flex-row items-center gap-2 pt-0.5">
+              <Text class={hint + " flex-1 min-w-0 line-clamp-1"}>{path()}</Text>
+              <If when={Boolean(editing())}>
+                <SipButton testID="folder-edit-browse" label="浏览选择…" size="xs" variant="secondary" icon={FolderOpen} onPress={browse} />
+              </If>
+            </View>
           </View>
           <If when={!editing()}>
             <Text class={hint}>包含子文件夹。Sip 只读取文件，划线和笔记保存在 Sip 中。</Text>
@@ -194,6 +202,51 @@ export function LocalFolderDialog() {
 
 export function SettingsObsidianSection(props:{compact?:boolean}={}) {
   const exporting = signal(false);
+  const clipFolderPath = signal("");
+  const clipIsDefault = signal(true);
+  const savingClipFolder = signal(false);
+
+  if (!props.compact) {
+    void sipApi.getClipFolder().then((res) => {
+      clipFolderPath.set(res.folderPath);
+      clipIsDefault.set(res.isDefault);
+    }).catch(() => {});
+  }
+
+  async function pickClipFolder() {
+    if (savingClipFolder()) return;
+    savingClipFolder.set(true);
+    try {
+      const picked = await sipApi.pickLocalFolder("选择剪藏保存位置");
+      if (!picked.path) return;
+      const res = await sipApi.setClipFolder(picked.path);
+      clipFolderPath.set(res.folderPath);
+      clipIsDefault.set(res.isDefault);
+      obsidianSources.set(res.sources);
+      notify(`已保存至「${res.source.name}」`);
+    } catch (e) {
+      notify(`设置剪藏位置失败：${String(e)}`, "error");
+    } finally {
+      savingClipFolder.set(false);
+    }
+  }
+
+  async function resetClipFolder() {
+    if (savingClipFolder()) return;
+    savingClipFolder.set(true);
+    try {
+      const res = await sipApi.setClipFolder("");
+      clipFolderPath.set(res.folderPath);
+      clipIsDefault.set(res.isDefault);
+      obsidianSources.set(res.sources);
+      notify("已恢复默认网页剪藏存储位置");
+    } catch (e) {
+      notify(`恢复默认位置失败：${String(e)}`, "error");
+    } finally {
+      savingClipFolder.set(false);
+    }
+  }
+
   async function exportNotes() {
     exporting.set(true);
     try {
@@ -206,6 +259,34 @@ export function SettingsObsidianSection(props:{compact?:boolean}={}) {
   }
   return (
     <View class={props.compact?"gap-2":"p-5 gap-3 rounded-2xl bg-card border border-border"}>
+      <If when={!props.compact}>
+        <View class="flex-row items-center gap-3 pb-2.5 border-b border-border">
+          <View class="flex-1 min-w-0 gap-1">
+            <Text class={title}>网页剪藏位置</Text>
+            <Text class={hint}>右键外链「抓取」的图文 Markdown 将保存到此目录。</Text>
+            <If when={!!clipFolderPath()}>
+              <Text class="text-[11.5px] text-muted-foreground line-clamp-1">
+                {clipFolderPath()}
+              </Text>
+            </If>
+          </View>
+          <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
+            <If when={!clipIsDefault()}>
+              <SipButton label="恢复默认" size="xs" variant="ghost" disabled={savingClipFolder} onPress={() => void resetClipFolder()} />
+            </If>
+            <SipButton
+              testID="clip-folder-pick"
+              label="选择文件夹…"
+              loadingLabel="保存中…"
+              loading={savingClipFolder}
+              size="xs"
+              variant="secondary"
+              icon={FolderOpen}
+              onPress={() => void pickClipFolder()}
+            />
+          </View>
+        </View>
+      </If>
       <View class="flex-row items-center gap-2">
         <View class="flex-1 gap-1">
           <Text class={title}>本地文件夹</Text>

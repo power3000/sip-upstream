@@ -1,11 +1,12 @@
 /**
- * [INPUT]: depends on sipApi from "../api/client", unifiedSettings from "../store/appStore"
- * [OUTPUT]: exports QuickPromptScope, QuickPromptItem, QUICK_PROMPT_SCOPES, DEFAULT_QUICK_PROMPTS, readQuickPrompts, listQuickPromptCategories, filterQuickPrompts, expandSlashQuickPrompt, saveQuickPrompts, upsertQuickPrompt, deleteQuickPrompt, moveQuickPrompt, resetQuickPrompts
- * [POS]: Centralized Quick Prompts store with user-defined freeform categories (no forced presets), persisted inside subcast.quickPrompts and shared by QuickPromptsPopover and SettingsQuickPrompts
+ * [INPUT]: depends on sipApi from "../api/client", unifiedSettings from "../store/appStore", ImageAspectRatio from "./imageArtifacts"
+ * [OUTPUT]: exports QuickPromptScope, QuickPromptItem, QUICK_PROMPT_SCOPES, DEFAULT_QUICK_PROMPTS, SlashMenuItem, parseSlashMenuQuery, filterSlashMenuItems, readQuickPrompts, listQuickPromptCategories, filterQuickPrompts, expandSlashQuickPrompt, saveQuickPrompts, upsertQuickPrompt, deleteQuickPrompt, moveQuickPrompt, resetQuickPrompts
+ * [POS]: Centralized Quick Prompts store with user-defined freeform categories (no forced presets), persisted inside subcast.quickPrompts and shared by QuickPromptsPopover, AiUnifiedComposer slash menu, and SettingsQuickPrompts
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import { sipApi } from "../api/client";
 import { unifiedSettings } from "../store/appStore";
+import type { ImageAspectRatio } from "./imageArtifacts";
 
 export type QuickPromptScope = "all" | "article" | "media" | "book";
 
@@ -94,6 +95,14 @@ export const DEFAULT_QUICK_PROMPTS: readonly QuickPromptItem[] = [
     scope: "all",
     builtin: true,
     body: "/画图 请将当前内容的核心逻辑与关键要点绘制成一张清晰、现代编辑杂志风的中文概念信息图（Infographic），使用温润浅米白底色、清晰的层级卡片与逻辑箭头、高对比度中文标题与要点关键词。",
+  },
+  {
+    id: "builtin-infographic-svg",
+    title: "生成矢量信息图",
+    slash: "infographic",
+    scope: "all",
+    builtin: true,
+    body: "请将当前内容的核心结构提炼为一张高信息密度的 AntV Infographic 矢量信息图，直接输出一个 ```infographic 代码块（不加多余解释）。规则：第一行从 `infographic list-row-simple-horizontal-arrow`、`infographic sequence-timeline-simple`、`infographic compare-binary-horizontal-simple-fold`、`infographic list-grid-badge-card` 中按内容结构择一；紧跟 `data`、`title`（≤10字）、`desc`（≤20字）及 `items`（3~5 项，每项包含简短 `label` ≤8字 和 `desc` ≤18字）。",
   },
   {
     id: "builtin-share-post",
@@ -251,4 +260,167 @@ export async function moveQuickPrompt(id: string, delta: -1 | 1): Promise<QuickP
 
 export async function resetQuickPrompts(): Promise<QuickPromptItem[]> {
   return saveQuickPrompts(DEFAULT_QUICK_PROMPTS.map((x) => ({ ...x })));
+}
+
+// ── Inline `/` Slash Command Menu (Notion / Cursor / Linear style) ───────────
+
+export type SlashMenuItem =
+  | {
+      kind: "mode";
+      id: string;
+      slash: string;
+      title: string;
+      description: string;
+      mode: "draw" | "video";
+      ratio?: ImageAspectRatio;
+      keywords: string;
+    }
+  | {
+      kind: "prompt";
+      id: string;
+      slash?: string;
+      title: string;
+      description: string;
+      category?: string;
+      body: string;
+    };
+
+/**
+ * Trigger slash menu ONLY when the input starts at index 0 with `/` and has no whitespace yet.
+ * Returns the filter query (empty string right after typing `/`), or `null` when menu should stay closed.
+ */
+export function parseSlashMenuQuery(raw: string): string | null {
+  if (!raw.startsWith("/")) return null;
+  const m = raw.match(/^\/([^\s]*)$/);
+  return m ? (m[1] ?? "") : null;
+}
+
+function isFuzzySubsequence(needle: string, haystack: string): boolean {
+  if (!needle) return true;
+  let ni = 0;
+  for (let hi = 0; hi < haystack.length && ni < needle.length; hi++) {
+    if (haystack[hi] === needle[ni]) ni++;
+  }
+  return ni === needle.length;
+}
+
+function scoreSlashMatch(q: string, slash: string, title: string, extra: string): number {
+  if (!q) return 10;
+  const sl = slash.toLowerCase();
+  const ti = title.toLowerCase();
+  const ex = extra.toLowerCase();
+  if (sl === q) return 100;
+  if (sl.startsWith(q)) return 90;
+  if (ti.startsWith(q)) return 85;
+  if (sl.includes(q)) return 75;
+  if (ti.includes(q)) return 70;
+  if (ex.includes(q)) return 55;
+  if (isFuzzySubsequence(q, sl) || isFuzzySubsequence(q, ti)) return 40;
+  return 0;
+}
+
+const BUILTIN_MODE_SLASH_ITEMS: readonly Extract<SlashMenuItem, { kind: "mode" }>[] = [
+  {
+    kind: "mode",
+    id: "mode-draw",
+    slash: "画图",
+    title: "画图模式",
+    description: "切入生图模式，自由选择 5 档宽高比与视觉风格",
+    mode: "draw",
+    keywords: "draw image img 生图 配图 图解 画一张",
+  },
+  {
+    kind: "mode",
+    id: "mode-draw-34",
+    slash: "小红书",
+    title: "画图 · 3:4 小红书",
+    description: "切入画图模式并锁定 3:4 竖版图文流比例",
+    mode: "draw",
+    ratio: "3:4",
+    keywords: "xhs 3:4 竖图 竖卡 小红书",
+  },
+  {
+    kind: "mode",
+    id: "mode-draw-169",
+    slash: "横图",
+    title: "画图 · 16:9 横屏",
+    description: "切入画图模式并锁定 16:9 公众号封面 / B站宽屏比例",
+    mode: "draw",
+    ratio: "16:9",
+    keywords: "16:9 横屏 宽屏 封面 公众号 youtube bilibili landscape",
+  },
+  {
+    kind: "mode",
+    id: "mode-draw-916",
+    slash: "竖屏",
+    title: "画图 · 9:16 竖屏",
+    description: "切入画图模式并锁定 9:16 抖音 / 视频号 / 手机壁纸比例",
+    mode: "draw",
+    ratio: "9:16",
+    keywords: "9:16 抖音 视频号 竖屏 壁纸 portrait reels",
+  },
+  {
+    kind: "mode",
+    id: "mode-video",
+    slash: "视频",
+    title: "讲解视频模式 (MP4)",
+    description: "打开画幅、时长与双语字幕配置，生成知识讲解短视频",
+    mode: "video",
+    keywords: "video mp4 短视频 讲解视频 制片",
+  },
+];
+
+export function filterSlashMenuItems(
+  query: string,
+  opts: {
+    scope?: QuickPromptScope;
+    hasVideoMode?: boolean;
+    itemsOverride?: readonly QuickPromptItem[];
+  } = {}
+): SlashMenuItem[] {
+  const q = query.trim().toLowerCase();
+  const modeCandidates = BUILTIN_MODE_SLASH_ITEMS.filter(
+    (m) => m.mode !== "video" || opts.hasVideoMode !== false
+  );
+
+  const prompts = filterQuickPrompts(opts.itemsOverride ?? readQuickPrompts(), {
+    scope: opts.scope ?? "all",
+  });
+
+  const scoredModes: Array<{ item: SlashMenuItem; score: number }> = [];
+  for (const m of modeCandidates) {
+    const score = scoreSlashMatch(q, m.slash, m.title, `${m.description} ${m.keywords}`);
+    if (score > 0) scoredModes.push({ item: m, score });
+  }
+
+  const scoredPrompts: Array<{ item: SlashMenuItem; score: number }> = [];
+  for (const p of prompts) {
+    const score = scoreSlashMatch(
+      q,
+      p.slash ?? "",
+      p.title,
+      `${p.category ?? ""} ${p.body}`
+    );
+    if (score > 0) {
+      scoredPrompts.push({
+        item: {
+          kind: "prompt",
+          id: p.id,
+          slash: p.slash,
+          title: p.title,
+          description: p.body.replace(/\s+/g, " ").trim(),
+          category: p.category,
+          body: p.body,
+        },
+        score,
+      });
+    }
+  }
+
+  if (q) {
+    scoredModes.sort((a, b) => b.score - a.score);
+    scoredPrompts.sort((a, b) => b.score - a.score);
+  }
+
+  return [...scoredModes.map((x) => x.item), ...scoredPrompts.map((x) => x.item)];
 }

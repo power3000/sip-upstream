@@ -1,11 +1,14 @@
 /**
- * [INPUT]: WordCard 提供单词和例句点查。walkTranslation 提供双语切换，walk 提供抽取与回看，ShelfQuote 提供金句操作，appStore 打开阅读器与节目。
- * [OUTPUT]: WalkView 渲染一条内容，底栏提供 ← / →、J / K 与空格切换及双向历史态提示。两组选项共用 WalkTab。isFromWalk 判断漫步来源，WalkReturn 作为内嵌返回按钮供文章与节目顶栏复用。
+ * [INPUT]: WordCard 提供单词和例句点查。SelectionBar 提供划词翻译、析句、收金句与生词收藏。walkTranslation 提供双语切换，walk 提供抽取与回看，ShelfQuote 提供金句操作，appStore 打开阅读器与节目。
+ * [OUTPUT]: WalkView 渲染一条内容（所有英文标题与摘要均支持单词直点查词与划词工具栏，中文段落支持划词），底栏提供 ← / →、J / K 与空格切换及双向历史态提示。两组选项共用 WalkTab。isFromWalk 判断漫步来源，WalkReturn 作为内嵌返回按钮供文章与节目顶栏复用。
  * [POS]: SipShell 挂载的随机漫步页。底部切换区独立于长文滚动区。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
-import { englishTerm, LookupSentence, openWordCard, wordCardsEnabled } from "./WordCard";
-import { Scroll, signal, Text, View } from "nsh";
+import { englishTerm, LookupSentence, openWordCard, sentenceFor, wordCardsEnabled, type WordSource } from "./WordCard";
+import { SelectionBar } from "./SelectionTools";
+import type { Passage } from "../store/selection";
+import { type Bounds, type TextStyle, colorScheme, effect, Overlay, Scroll, signal, Text, View } from "nsh";
+import { TextView } from "nsh/base";
 import {
   activeChannel,
   episodes,
@@ -23,7 +26,7 @@ import {
   resolveEnglishFontSize,
   resolveFontFamily,
 } from "../utils/fonts";
-import { SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
+import { activeThemePalette, SIP_ACCENT, SIP_LAYOUT } from "../utils/tokens";
 import { ArrowLeft, Ico, PanelLeftClose, PanelLeftOpen, Shuffle } from "./Icons";
 import { SipButton } from "./SipButton";
 import { SipEmptyState } from "./SipEmptyState";
@@ -41,7 +44,6 @@ const hints = {
 };
 const modes: Filter[] = ["all", ...kinds];
 const accent = "text-[14px] font-medium text-sip-accent";
-const heading = "text-[27px] leading-[40px] font-semibold text-[#211F1C] dark:text-[#F6F5F0]";
 const body = "text-[18px] leading-[32px] text-[#47443E] dark:text-[#D6D2CB]";
 const source = "text-[14px] leading-[22px] text-[#77716B] dark:text-[#ABA69F]";
 const bar = "flex-row items-center gap-3 pr-6 border-b border-border";
@@ -85,8 +87,72 @@ export function WalkReturn() {
   );
 }
 
-function Content(p: { entry: Encounter }) {
+type WalkSelection = {
+  passage: Passage;
+  bounds?: Bounds | null;
+};
+
+function WalkRichText(p: {
+  text: string;
+  source: WordSource;
+  fontSize: number;
+  lineHeight: number;
+  fontWeight?: TextStyle["fontWeight"];
+  color: string;
+  testID?: string;
+  onSelecting?: () => void;
+  onSelected: (selected: string, bounds?: Bounds | null) => void;
+}) {
+  const hasEnglish = () => /[a-z]/i.test(p.text);
+  return (
+    <If
+      when={wordCardsEnabled() && hasEnglish()}
+      else={
+        <TextView
+          testID={p.testID}
+          document={{ blocks: [{ type: "paragraph", content: [{ type: "text", text: p.text }] }] }}
+          selectable={true}
+          styles={{
+            root: {
+              fontSize: p.fontSize,
+              lineHeight: p.lineHeight,
+              fontWeight: p.fontWeight,
+              color: p.color,
+            },
+            paragraph: { marginBottom: 0 },
+          }}
+          onSelectionChange={(e) => {
+            if (e.dragging) p.onSelecting?.();
+            else if (e.text.trim()) p.onSelected(e.text.trim(), e.pageBounds);
+          }}
+        />
+      }
+    >
+      <LookupSentence
+        testID={p.testID}
+        text={p.text}
+        source={p.source}
+        fontSize={p.fontSize}
+        lineHeight={p.lineHeight}
+        fontWeight={p.fontWeight}
+        color={p.color}
+        onSelecting={p.onSelecting}
+        onSelected={p.onSelected}
+      />
+    </If>
+  );
+}
+
+function Content(p: {
+  entry: Encounter;
+  onSelect: (sel: WalkSelection | null) => void;
+}) {
   const e = p.entry;
+  const dark = () => colorScheme() === "dark";
+  const headingColor = () => (dark() ? "#F6F5F0" : "#211F1C");
+  const bodyColor = () => (dark() ? "#D6D2CB" : "#47443E");
+  const origColor = () => (dark() ? "#BBB6AD" : "#79736C");
+
   if (e.kind === "quote") {
     const saved = signal(e.saved);
     return (
@@ -118,12 +184,33 @@ function Content(p: { entry: Encounter }) {
     const revealed = signal(false);
     const w=e.word;
     const sentence=w.sentence?.trim() || w.ctx?.trim() || "";
-    const origin={
+    const origin: WordSource={
       sentence:sentence||w.word, sentenceZh:w.sentenceZh||undefined,
       episodeId:w.episodeId, episodeTitle:w.episodeTitle, showTitle:w.showTitle||undefined,
       start:w.start, end:w.end, local:w.episodeId?.startsWith("article:obsdoc:"),
     };
     const clickable=()=>wordCardsEnabled() && !!englishTerm(w.word);
+    const selectWordSentence = (selected: string, bounds?: Bounds | null) => {
+      const isArticle = !!w.episodeId?.startsWith("article:");
+      const isBook = !!w.showTitle?.startsWith("sip://book/");
+      p.onSelect({
+        bounds,
+        passage: {
+          sentence: sentence || selected,
+          end: w.end || undefined,
+          quote: {
+            sourceKind: isBook ? "book" : isArticle ? "article" : "media",
+            sourceId: isArticle ? w.episodeId.slice("article:".length) : w.episodeId,
+            sourceTitle: w.episodeTitle || w.word,
+            sourceAuthor: w.showTitle || "",
+            sourceUrl: isBook ? w.showTitle || "" : "",
+            quoteOrig: selected,
+            quoteZh: selected === sentence ? w.sentenceZh || "" : "",
+            positionOrder: w.start || 0,
+          },
+        },
+      });
+    };
 
     return (
       <View class="gap-4">
@@ -140,7 +227,8 @@ function Content(p: { entry: Encounter }) {
         </If>
         <If when={!!sentence}>
           <If when={wordCardsEnabled() && /[a-z]/i.test(sentence)} else={<Text class={body}>{sentence}</Text>}>
-            <LookupSentence text={sentence} source={origin} focus={w.word}/>
+            <LookupSentence text={sentence} source={origin} focus={w.word}
+              onSelecting={() => p.onSelect(null)} onSelected={selectWordSentence}/>
           </If>
         </If>
         <If when={revealed()}>
@@ -176,6 +264,40 @@ function Content(p: { entry: Encounter }) {
       ? SIP_ACCENT.text
       : "text-[#79736C] dark:text-[#BBB6AD]";
   const duration = article ? "" : formatDuration(e.episode.duration);
+  const baseWordSource = (sentence: string, sentenceZh?: string): WordSource => ({
+    sentence,
+    sentenceZh: sentenceZh || undefined,
+    episodeId: article ? "article:" + e.articleId : e.episode.id,
+    episodeTitle: article ? e.title : e.episode.title,
+    showTitle: article ? e.source : e.episode.showTitle || "",
+    start: 0,
+    end: 0,
+    local: article && e.articleId.startsWith("obsdoc:"),
+  });
+  const selectText = (blockText: string, blockZh?: string) => (selected: string, bounds?: Bounds | null) => {
+    const ctxSentence = sentenceFor(blockText, selected);
+    const sourceUrl = article
+      ? ""
+      : e.episode.videoId
+        ? "https://www.youtube.com/watch?v=" + e.episode.videoId
+        : e.episode.link || "";
+    p.onSelect({
+      bounds,
+      passage: {
+        sentence: ctxSentence,
+        quote: {
+          sourceKind: article ? (e.articleId.startsWith("obsdoc:") ? "obsidian" : "article") : "media",
+          sourceId: article ? e.articleId : e.episode.id,
+          sourceTitle: article ? e.title : e.episode.title,
+          sourceAuthor: article ? e.source : e.episode.showTitle || "播客",
+          sourceUrl,
+          quoteOrig: selected,
+          quoteZh: blockZh && selected === blockText ? blockZh : "",
+          positionOrder: 0,
+        },
+      },
+    });
+  };
   return (
     <View class="gap-4">
       <View class="flex-row items-center justify-between gap-2 flex-wrap">
@@ -190,41 +312,65 @@ function Content(p: { entry: Encounter }) {
         </If>
       </View>
       <View class="gap-1">
-        <Text
-          class={heading}
-          style={{
-            fontFamily: origFirst() && tr.titleOriginal() ? enFont() : zhFont(),
-          }}
-        >
-          {origFirst() && tr.titleOriginal() ? tr.titleOriginal() : tr.title()}
-        </Text>
+        <WalkRichText
+          testID="walk-title-text"
+          text={origFirst() && tr.titleOriginal() ? tr.titleOriginal() : tr.title()}
+          source={baseWordSource(
+            origFirst() && tr.titleOriginal() ? tr.titleOriginal() : tr.title(),
+            origFirst() && tr.titleOriginal() ? tr.title() : undefined,
+          )}
+          fontSize={27}
+          lineHeight={40}
+          fontWeight="600"
+          color={headingColor()}
+          onSelecting={() => p.onSelect(null)}
+          onSelected={selectText(
+            origFirst() && tr.titleOriginal() ? tr.titleOriginal() : tr.title(),
+          )}
+        />
         <If when={!!tr.titleOriginal()}>
-          <Text
-            style={{
-              fontFamily: origFirst() ? zhFont() : enFont(),
-            }}
-            class={
-              origFirst()
-                ? `text-[15.5px] font-medium leading-[23px] ${zhSecondaryCls()}`
-                : "text-[15.5px] font-medium leading-[23px] text-[#79736C] dark:text-[#BBB6AD]"
+          <WalkRichText
+            testID="walk-title-orig"
+            text={origFirst() ? tr.title() : tr.titleOriginal()}
+            source={baseWordSource(
+              origFirst() ? tr.title() : tr.titleOriginal(),
+              origFirst() ? tr.titleOriginal() : tr.title(),
+            )}
+            fontSize={15.5}
+            lineHeight={23}
+            fontWeight="500"
+            color={
+              origFirst() && bStyle() === "tint"
+                ? activeThemePalette(colorScheme()).accentText
+                : origColor()
             }
-          >
-            {origFirst() ? tr.title() : tr.titleOriginal()}
-          </Text>
+            onSelecting={() => p.onSelect(null)}
+            onSelected={selectText(
+              origFirst() ? tr.title() : tr.titleOriginal(),
+              origFirst() ? tr.titleOriginal() : tr.title(),
+            )}
+          />
         </If>
       </View>
       <If when={!!tr.summary()}>
         <View class="gap-1">
-          <Text
-            class={body}
-            style={{
-              fontFamily: origFirst() && tr.summaryOriginal() ? enFont() : zhFont(),
-              fontSize: origFirst() && tr.summaryOriginal() ? enFs() : baseFs(),
-              lineHeight: Math.round((origFirst() && tr.summaryOriginal() ? enFs() : baseFs()) * 1.65),
-            }}
-          >
-            {origFirst() && tr.summaryOriginal() ? tr.summaryOriginal() : tr.summary()}
-          </Text>
+          <WalkRichText
+            testID="walk-summary-text"
+            text={origFirst() && tr.summaryOriginal() ? tr.summaryOriginal() : tr.summary()}
+            source={baseWordSource(
+              origFirst() && tr.summaryOriginal() ? tr.summaryOriginal() : tr.summary(),
+              origFirst() && tr.summaryOriginal() ? tr.summary() : undefined,
+            )}
+            fontSize={origFirst() && tr.summaryOriginal() ? enFs() : baseFs()}
+            lineHeight={Math.round(
+              (origFirst() && tr.summaryOriginal() ? enFs() : baseFs()) * 1.65,
+            )}
+            color={bodyColor()}
+            onSelecting={() => p.onSelect(null)}
+            onSelected={selectText(
+              origFirst() && tr.summaryOriginal() ? tr.summaryOriginal() : tr.summary(),
+            )}
+          />
           <If when={!!tr.summaryOriginal()}>
             {(() => {
               if (origFirst() && bStyle() === "blur" && !blurRevealed()) {
@@ -239,20 +385,28 @@ function Content(p: { entry: Encounter }) {
                   </View>
                 );
               }
+              const subFs = origFirst() ? zhSubFs() : Math.max(13, Math.round(enFs() * 0.92));
+              const subColor =
+                origFirst() && bStyle() === "tint"
+                  ? activeThemePalette(colorScheme()).accentText
+                  : origColor();
               const subNode = (
-                <Text
-                  onPress={origFirst() && bStyle() === "blur" ? () => blurRevealed.set(false) : undefined}
-                  style={{
-                    fontFamily: origFirst() ? zhFont() : enFont(),
-                    fontSize: origFirst() ? zhSubFs() : Math.max(13, Math.round(enFs() * 0.92)),
-                    lineHeight: Math.round(
-                      (origFirst() ? zhSubFs() : Math.max(13, Math.round(enFs() * 0.92))) * 1.58,
-                    ),
-                  }}
-                  class={origFirst() ? zhSecondaryCls() : "text-[#79736C] dark:text-[#BBB6AD]"}
-                >
-                  {origFirst() ? tr.summary() : tr.summaryOriginal()}
-                </Text>
+                <WalkRichText
+                  testID="walk-summary-orig"
+                  text={origFirst() ? tr.summary() : tr.summaryOriginal()}
+                  source={baseWordSource(
+                    origFirst() ? tr.summary() : tr.summaryOriginal(),
+                    origFirst() ? tr.summaryOriginal() : tr.summary(),
+                  )}
+                  fontSize={subFs}
+                  lineHeight={Math.round(subFs * 1.58)}
+                  color={subColor}
+                  onSelecting={() => p.onSelect(null)}
+                  onSelected={selectText(
+                    origFirst() ? tr.summary() : tr.summaryOriginal(),
+                    origFirst() ? tr.summaryOriginal() : tr.summary(),
+                  )}
+                />
               );
               if (origFirst() && bStyle() === "paper") {
                 return (
@@ -302,8 +456,33 @@ function Content(p: { entry: Encounter }) {
 export function WalkView() {
   if ((!walk.current() || walk.error()) && !walk.busy()) void walk.next();
   const empty = () => !!walk.error();
+  const selected = signal<WalkSelection | null>(null);
+  const closeSelection = () => selected.set(null);
+  effect(() => {
+    walk.current();
+    selected.set(null);
+  });
   return (
-    <View class="flex-1 min-w-0" testID="walk-view">
+    <View class="flex-1 min-w-0 relative" testID="walk-view">
+      <If when={selected()}>
+        {(sel) => (
+          <Overlay
+            anchor={sel().bounds}
+            placement="top"
+            offset={8}
+            margin={12}
+            onCancel={closeSelection}
+            onPressOutside={closeSelection}
+          >
+            <SelectionBar
+              prefix="walk"
+              passage={() => sel().passage}
+              close={closeSelection}
+              canLookup={/[a-zA-Z]/.test(sel().passage.quote.quoteOrig)}
+            />
+          </Overlay>
+        )}
+      </If>
       <View desktop={{ windowDrag: true }} style={barStyle()} class={bar}>
         <View
           role="button"
@@ -342,7 +521,7 @@ export function WalkView() {
             </SipEmptyState>
           </If>
           <Each of={!empty() && walk.current() ? [walk.current()!] : []}>
-            {(entry) => <Content entry={entry()} />}
+            {(entry) => <Content entry={entry()} onSelect={(s) => selected.set(s)} />}
           </Each>
         </View>
       </Scroll>

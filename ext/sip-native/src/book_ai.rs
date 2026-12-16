@@ -422,6 +422,14 @@ pub async fn lookup_or_translate(state: &SipState, payload: &Value) -> Result<Va
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("请先选中需要翻译或查词的文字"))?;
     let sentence = payload.get("sentence").and_then(Value::as_str).unwrap_or("");
+    let passage = payload.get("passage").and_then(Value::as_str).unwrap_or("").trim();
+    let effective_context = if !passage.is_empty() && passage != text {
+        passage.chars().take(1500).collect::<String>()
+    } else if !sentence.is_empty() && sentence != text {
+        sentence.chars().take(1500).collect::<String>()
+    } else {
+        String::new()
+    };
     let book_title = payload.get("bookTitle").and_then(Value::as_str).unwrap_or("");
     let requested_target = payload
         .get("target")
@@ -459,11 +467,15 @@ pub async fn lookup_or_translate(state: &SipState, payload: &Value) -> Result<Va
         if let Some(resolved) = resolved_opt {
                 let prompt = if is_term {
                     format!(
-                        "你是一本面向深度阅读者的词典。请用 {actual_target} 解释以下词条，先给本句语境义，再给常见义项。仅输出合法 JSON，不要代码块：\n{{\"lemma\":\"原形\",\"phonetic\":\"音标\",\"meaning\":\"本句语境释义\",\"senses\":[{{\"pos\":\"词性\",\"def\":\"释义\"}}],\"note\":\"用法提示\",\"example\":\"例句\",\"exampleTranslation\":\"例句译文\"}}\n书名：《{book_title}》\n原句：{sentence}\n查询：{text}"
+                        "你是一本面向深度阅读者的词典。请用 {actual_target} 解释以下词条，先给本句语境义，再给常见义项。仅输出合法 JSON，不要代码块：\n{{\"lemma\":\"原形\",\"phonetic\":\"音标\",\"meaning\":\"本句语境释义\",\"senses\":[{{\"pos\":\"词性\",\"def\":\"释义\"}}],\"note\":\"用法提示\",\"example\":\"例句\",\"exampleTranslation\":\"例句译文\"}}\n书名：《{book_title}》\n语境：{effective_context}\n查询：{text}"
+                    )
+                } else if !effective_context.is_empty() {
+                    format!(
+                        "你是精准自然的出版级译者。将「待翻译」片段翻译为 {actual_target}，仅输出该片段的译文本身，不加引号或说明。\n## 语境消歧规则\n1. 下方「所在段落」仅供理解词义与指代，严禁把「所在段落」的其他内容翻译或混入输出；\n2. 若待翻译的是单词或短语，务必按其在段落中的具体含义翻译。\n来源：《{book_title}》\n所在段落：\n{effective_context}\n\n待翻译：\n{text}"
                     )
                 } else {
                     format!(
-                        "你是精准自然的书籍译者。将以下片段翻译为 {actual_target}，结合书名与上下文统一术语，仅输出译文本身，不加引号或说明。\n书名：《{book_title}》\n上下文：{sentence}\n待翻译：\n{text}"
+                        "你是精准自然的出版级译者。将以下片段翻译为 {actual_target}，自然流畅、去翻译腔，仅输出译文本身，不加引号或说明。\n来源：《{book_title}》\n待翻译：\n{text}"
                     )
                 };
                 let noop = subcast_core::ctx::NoopSink;

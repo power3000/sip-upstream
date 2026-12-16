@@ -18,12 +18,16 @@ import { buildChatPdfHtml, buildEpisodePdfHtml } from "../utils/exportPdfHtml";
 import { Input, TextView } from "nsh/base";
 import {
   askActiveEpisode,
+  cancelEpisodeChatPrep,
   cancelMediaAiJob,
+  clipExternalLinkToFolder,
   companionPrefs,
+  episodeChatPrep,
   episodeChatStream,
   episodeDeepStream,
   episodeGuideStream,
   escapeDismissTick,
+  fallbackEpisodeChatToNotes,
   generateActiveDeepArticle,
   generateActiveGuide,
   getMediaAiJob,
@@ -32,13 +36,16 @@ import {
   mediaPanelWidth,
   notify,
   notifyFileSaved,
+  openEpisode,
   openSettingsPage,
   resetTypographyScope,
   sipSettings,
   translatedTitles,
+  unifiedSettings,
   updateCompanionPrefs,
   updateSipTypography,
 } from "../store/appStore";
+import { recognition } from "../store/transcription";
 import type { EpisodeDetail } from "../types";
 import { openMarkdownImageLightbox } from "../utils/articleImages";
 import { resolveFontFamily } from "../utils/fonts";
@@ -72,15 +79,17 @@ import {
   buildDiagramPromptFromAnswer,
   extractAnswerSources,
   detectImageIntent,
-  enrichImagePromptWithContext,
   parseImageCommand,
   type AiComposerMode,
   type ImageAspectRatio,
 } from "./AiChatPrimitives";
 import { expandSlashQuickPrompt } from "../utils/quickPrompts";
+import { useChatImageGen } from "../utils/useChatImageGen";
 import { useChatVideoGen } from "../utils/useChatVideoGen";
-import { detectVideoIntent, shouldSuggestVideoForAnswer } from "../utils/videoArtifacts";
-import { VideoGenPopover, VideoGenProgressBar } from "./VideoGenPopover";
+import type { AiImageArtifactData } from "../utils/imageArtifacts";
+import { detectVideoIntent, shouldSuggestVideoForAnswer, type VideoAspectRatio } from "../utils/videoArtifacts";
+import { ImageGenErrorCard, ImageGenProgressBar } from "./AiImageArtifactCard";
+import { VideoGenErrorCard, VideoGenPopover, VideoGenProgressBar } from "./VideoGenPopover";
 import { FontChipStrip } from "./FontPicker";
 import { MediaCardDeckPanel } from "./MediaCardDeckPanel";
 import { SipTooltip } from "./SipTooltip";
@@ -107,6 +116,23 @@ export interface MediaCompanionPanelProps {
   beforeReading:()=>void;
 }
 
+const mediaLinkContextMenu = [
+  { id: "openLink", label: "打开链接" },
+  { id: "copyLink", label: "复制链接" },
+  { id: "clipLink", label: "抓取" },
+  { id: "copy" },
+];
+
+function handleMediaLinkContextMenu(e: { id: string; url?: string | null }) {
+  if (e.id !== "clipLink") return;
+  const u = (e.url || "").trim();
+  if (u.startsWith("http://") || u.startsWith("https://")) {
+    void clipExternalLinkToFolder(u);
+  } else {
+    notify("请右键点击外部链接进行抓取", "error");
+  }
+}
+
 export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
   const selected=signal<{passage:Passage;bounds:Bounds}|null>(null);
   const closeSelection=()=>selected.set(null);
@@ -130,15 +156,14 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
   const questionInput = signal("");
   const resetNextChat = signal(false);
   const aiChatMode = signal<AiComposerMode>("ask");
-  const aiImageRatio = signal<ImageAspectRatio>("1:1");
-  const aiImageBusy = signal(false);
-  const mediaVideoGen = useChatVideoGen();
+  const mediaImageGen = useChatImageGen(() => `media:${props.detail().episode.id}`);
+  const mediaVideoGen = useChatVideoGen(() => `media:${props.detail().episode.id}`);
 
   async function runMediaVideoGen(promptText: string, displayUserLabel?: string) {
     const ep = props.detail().episode;
     const cleanPrompt =
       promptText.trim() || `请将这期节目《${ep.title}》做成一条有洞见、有创意的讲解短视频`;
-    if (mediaVideoGen.busy() || aiImageBusy() || Boolean(liveChatStream())) return;
+    if (mediaVideoGen.busy()) return;
     localImageTurns.update((list) => [
       ...list,
       {
@@ -158,11 +183,15 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
       ep.notes ||
       "";
     await mediaVideoGen.start({
+      targetKey: `media:${ep.id}`,
       prompt: cleanPrompt,
       title: ep.title,
       sourceText: guideText.slice(0, 12000),
       contentKind: "media",
       images,
+      onOpen: () => {
+        void openEpisode(ep.id);
+      },
       onSuccess: (markdown, modelLabel) => {
         localImageTurns.update((list) => [
           ...list,
@@ -203,64 +232,85 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
     return [...props.detail().chat, ...extra];
   });
 
-  async function runMediaImageGen(promptText: string, displayUserLabel?: string, turnIdx?: number) {
-    if (!promptText.trim() || aiImageBusy() || Boolean(liveChatStream())) return;
-    const epId = props.detail().episode.id;
-    aiImageBusy.set(true);
+  async function runMediaImageGen(
+    promptText: string,
+    displayUserLabel?: string,
+    turnIdx?: number,
+    overrideRatio?: ImageAspectRatio,
+    rawPrompt?: string
+  ) {
+    if (!promptText.trim() || mediaImageGen.busy()) return;
+    if (overrideRatio) mediaImageGen.setRatio(overrideRatio);
+    const d = props.detail();
+    const epId = d.episode.id;
     if (turnIdx !== undefined) aiDrawingTurnIdx.set(turnIdx);
     localImageTurns.update((list) => [
       ...list,
       { episodeId: epId, role: "user", content: displayUserLabel || `/画图 ${promptText}`, createdAt: Date.now() },
     ]);
     try {
-      const d = props.detail();
       const transcriptPreview = (d.transcript?.segments ?? [])
         .slice(0, 40)
         .map((c) => c.text)
         .join(" ");
-      const enrichedPrompt = enrichImagePromptWithContext(promptText, {
+      await mediaImageGen.start({
+        targetKey: `media:${epId}`,
+        prompt: promptText,
+        rawPrompt: rawPrompt || promptText,
         title: d.episode.title,
         body: d.guide || transcriptPreview,
         kindLabel: "节目",
-      });
-      const res = await sipApi.generateChatImage({
-        prompt: enrichedPrompt,
-        aspectRatio: aiImageRatio(),
-      });
-      const caption = res.revisedPrompt ? `\n\n${res.revisedPrompt}` : "";
-      localImageTurns.update((list) => [
-        ...list,
-        {
-          episodeId: epId,
-          role: "assistant",
-          content: `${res.markdown}${caption}`,
-          model: `${res.provider} · ${res.model} (${(res.elapsedMs / 1000).toFixed(1)}s)`,
-          createdAt: Date.now(),
+        aspectRatio: overrideRatio,
+        onOpen: () => {
+          void openEpisode(epId);
         },
-      ]);
-      notify("图解已生成，点击图片可放大查看");
-    } catch (e) {
-      const msg = String(e).replace(/^Error:\s*/, "");
-      localImageTurns.update((list) => [
-        ...list,
-        {
-          episodeId: epId,
-          role: "assistant",
-          content: `生图失败：${msg}\n\n可在「设置 → AI 模型 → 按场景分配 → 对话生图与视觉图解」中配置生图模型。`,
-          model: "ImageGen",
-          createdAt: Date.now(),
+        onSuccess: (markdown, modelLabel) => {
+          localImageTurns.update((list) => [
+            ...list,
+            {
+              episodeId: epId,
+              role: "assistant",
+              content: markdown,
+              model: modelLabel,
+              createdAt: Date.now(),
+            },
+          ]);
         },
-      ]);
-      notify(`生图失败：${msg}`, "error");
+        onError: (errMd) => {
+          localImageTurns.update((list) => [
+            ...list,
+            {
+              episodeId: epId,
+              role: "assistant",
+              content: errMd,
+              model: "ImageGen",
+              createdAt: Date.now(),
+            },
+          ]);
+        },
+      });
     } finally {
-      aiImageBusy.set(false);
       aiDrawingTurnIdx.set(null);
     }
   }
 
+  function handleRedrawMediaImage(image: AiImageArtifactData, nextRatio: ImageAspectRatio) {
+    const basePrompt = image.rawPrompt || image.prompt || `《${props.detail().episode.title}》核心视觉图解`;
+    void runMediaImageGen(basePrompt, `按 ${nextRatio} 重画图解`, undefined, nextRatio, basePrompt);
+  }
+
+  function handleMediaImageToVideo(image: AiImageArtifactData) {
+    const vidRatio: VideoAspectRatio = image.aspectRatio === "4:3" ? "16:9" : image.aspectRatio;
+    mediaVideoGen.updateOptions({ aspectRatio: vidRatio });
+    void runMediaVideoGen(
+      image.rawPrompt || image.prompt || `请基于《${props.detail().episode.title}》生成一条知识讲解短视频`,
+      `按 ${vidRatio} 将图解延伸为讲解视频`
+    );
+  }
+
   async function submitMediaQuestion(raw?: string) {
     const rawQ = (raw ?? questionInput()).trim();
-    if (!rawQ || liveChatStream() || aiImageBusy() || mediaVideoGen.busy()) return;
+    if (!rawQ || liveChatStream() || liveChatPrep()) return;
     if (!raw) questionInput.set("");
     const q = expandSlashQuickPrompt(rawQ, "media") ?? rawQ;
     const vidIntent = detectVideoIntent(q);
@@ -272,7 +322,7 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
     const intent = detectImageIntent(q);
     if (aiChatMode() === "draw" || intent.mode === "direct") {
       const promptText = intent.mode === "direct" ? intent.prompt : (parseImageCommand(q) || q);
-      await runMediaImageGen(promptText, q);
+      await runMediaImageGen(promptText, q, undefined, undefined, q);
       return;
     }
     const shouldReset = resetNextChat();
@@ -284,7 +334,10 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
       if (last) {
         await runMediaImageGen(
           buildDiagramPromptFromAnswer(last.content, props.detail().episode.title),
-          "自动配图"
+          "自动配图",
+          undefined,
+          undefined,
+          q
         );
       }
     }
@@ -344,6 +397,20 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
   const liveChatStream = computed(() => {
     const s = episodeChatStream();
     return s && s.episodeId === props.detail().episode.id ? s : null;
+  });
+  const liveChatPrep = computed(() => {
+    const p = episodeChatPrep();
+    return p && p.episodeId === props.detail().episode.id ? p : null;
+  });
+  const hasTranscript = computed(() => Boolean(props.detail().transcript?.segments?.length));
+  const missingTranscriptHint = computed(() => {
+    if (hasTranscript()) return null;
+    if (props.autoFetchingSub()) return "正在自动查找官方与共享字幕…";
+    const rec = recognition(unifiedSettings());
+    if (rec.unavailable) {
+      return `尚无逐字稿 · 云端识别（${rec.label}）未配置密钥，可在设置中配置或切回本机模型`;
+    }
+    return `尚无逐字稿 · 提问或生成时将自动调用「${rec.label}」先转写再完成`;
   });
 
   effect(() => {
@@ -1346,6 +1413,11 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                       loading={() => Boolean(activeDeepJob())}
                       onPress={() => generateActiveDeepArticle(props.detail().episode.id, false)}
                     />
+                    <If when={!activeDeepJob() && Boolean(missingTranscriptHint())}>
+                      <Text class="text-[11.5px] text-muted-foreground text-center max-w-[300px] leading-[18px]">
+                        {missingTranscriptHint()}
+                      </Text>
+                    </If>
                     <If when={activeDeepJob()}>
                       {(job) => (
                         <AiStageProgressCard
@@ -1479,6 +1551,8 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                   <TextView
                     onSelectionChange={e=>selectText("AI 精读",article(),e)}
                     markdown={citeTimes(cleanLeadingTitle(article()),props.detail(),showCiteStamps())} onLinkPress={jumpToCue}
+                    contextMenu={mediaLinkContextMenu}
+                    onContextMenuSelect={handleMediaLinkContextMenu}
                     onImagePress={({ image }) =>
                       openMarkdownImageLightbox(
                         cleanLeadingTitle(article()),
@@ -1560,6 +1634,11 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                       loading={() => Boolean(activeGuideJob())}
                       onPress={() => generateActiveGuide(props.detail().episode.id, false)}
                     />
+                    <If when={!activeGuideJob() && Boolean(missingTranscriptHint())}>
+                      <Text class="text-[11.5px] text-muted-foreground text-center max-w-[300px] leading-[18px]">
+                        {missingTranscriptHint()}
+                      </Text>
+                    </If>
                     <If when={activeGuideJob()}>
                       {(job) => (
                         <AiStageProgressCard
@@ -1643,6 +1722,8 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                   <TextView
                     onSelectionChange={e=>selectText("AI 导读",guide(),e)}
                     markdown={citeTimes(guide(),props.detail(),showCiteStamps())} onLinkPress={jumpToCue}
+                    contextMenu={mediaLinkContextMenu}
+                    onContextMenuSelect={handleMediaLinkContextMenu}
                     onImagePress={({ image }) => openMarkdownImageLightbox(guide(), image.src)}
                     streamingCaret={isStreamingGuide() ? <AiStreamCaret /> : undefined}
                     selectable
@@ -1678,7 +1759,11 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
           />
           <Scroll class="flex-1" contentClass="px-4 py-4 gap-3">
             <If
-              when={(!resetNextChat() && props.detail().chat.length > 0) || Boolean(liveChatStream())}
+              when={
+                (!resetNextChat() && props.detail().chat.length > 0) ||
+                Boolean(liveChatStream()) ||
+                Boolean(liveChatPrep())
+              }
               else={
                 <If
                   when={hasAiReady()}
@@ -1703,7 +1788,8 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                 >
                   <AiChatEmptyIntro
                     kind="media"
-                    disabled={() => Boolean(liveChatStream())}
+                    disabled={() => Boolean(liveChatStream() || liveChatPrep())}
+                    waitNote={missingTranscriptHint}
                     onSelect={(prompt) => {
                       const shouldReset = resetNextChat();
                       resetNextChat.set(false);
@@ -1740,6 +1826,8 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                           onRegenerateVideo={(p) =>
                             void runMediaVideoGen(p, "换一种全新创意重做讲解视频")
                           }
+                          onRedrawImage={handleRedrawMediaImage}
+                          onImageToVideo={handleMediaImageToVideo}
                           onImagePress={({ image }) =>
                             openMarkdownImageLightbox(turn().content, image.src)
                           }
@@ -1753,6 +1841,8 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                         markdown={turn().content}
                         selectable
                         links="open"
+                        contextMenu={mediaLinkContextMenu}
+                        onContextMenuSelect={handleMediaLinkContextMenu}
                         styles={chatMarkdownStyles()}
                         class="text-primary-foreground"
                       />
@@ -1770,22 +1860,26 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
                         modelLabel={() => turn().model || "AI"}
                         content={() => turn().content}
                         drawing={() => aiDrawingTurnIdx() === idx()}
-                        onDrawDiagram={() =>
+                        imageRatio={() => mediaImageGen.ratio()}
+                        onDrawDiagram={(overrideRatio) =>
                           void runMediaImageGen(
                             buildDiagramPromptFromAnswer(
                               turn().content,
                               props.detail().episode.title
                             ),
-                            "将上面的回答画成知识图解",
-                            idx()
+                            overrideRatio
+                              ? `按 ${overrideRatio} 将上面的回答画成知识图解`
+                              : "将上面的回答画成知识图解",
+                            idx(),
+                            overrideRatio
                           )
                         }
                         videoGenerating={() => mediaVideoGen.busy()}
                         suggestVideo={() => shouldSuggestVideoForAnswer(turn().content)}
                         onGenerateVideo={() =>
                           void runMediaVideoGen(
-                            `请基于以下播客/视频回答与节目内容制作一条有洞见的讲解视频：\n${turn().content.slice(0, 1800)}`,
-                            "将上面的回答生成讲解视频"
+                            `请直接基于《${props.detail().episode.title}》这期节目的原文与导读核心内容，制作一条通俗、有洞见的知识讲解短视频（聚焦节目核心观点与案例，不要只复述简短对话回复）。`,
+                            "根据节目原文生成讲解视频"
                           )
                         }
                       />
@@ -1795,22 +1889,58 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
               </Each>
             </If>
 
-            {/* Live Streaming Episode Q&A Reply or Image Generation Progress */}
-            <If when={Boolean(liveChatStream()) || aiImageBusy()}>
+            {/* Stage 1/2: Auto-Transcribing before AI Q&A */}
+            <If when={liveChatPrep()}>
+              {(prep) => {
+                const pct = () => Math.max(0, Math.min(100, Math.round((prep().progress ?? 0) * 100)));
+                return (
+                  <View class="self-start rounded-2xl bg-card border border-border px-3.5 py-3 w-full max-w-[96%] gap-2.5">
+                    <View class="flex-row items-center justify-between gap-2">
+                      <Text class="text-[12.5px] font-semibold text-foreground flex-1 min-w-0 line-clamp-1">
+                        步骤 1/2 · 正在获取逐字稿（{prep().engineLabel}）
+                      </Text>
+                      <If when={pct() > 0}>
+                        <Text class="text-[11.5px] font-medium text-sip-accent">
+                          {pct()}%
+                        </Text>
+                      </If>
+                    </View>
+                    <Text class="text-[11.5px] text-muted-foreground leading-[17px]">
+                      {prep().message || "正在识别音频，完成后将自动继续回答…"}
+                    </Text>
+                    <View class="h-[4px] w-full rounded-full bg-secondary overflow-hidden">
+                      <View
+                        class="h-full rounded-full bg-sip-dot"
+                        style={{ width: `${Math.max(6, pct())}%` }}
+                      />
+                    </View>
+                    <View class="flex-row items-center gap-2 pt-0.5">
+                      <SipButton
+                        label="不等转写，先按简介回答"
+                        size="xs"
+                        variant="secondary"
+                        onPress={() => fallbackEpisodeChatToNotes(props.detail().episode.id)}
+                      />
+                      <SipButton
+                        label="取消"
+                        size="xs"
+                        variant="ghost"
+                        onPress={() => void cancelEpisodeChatPrep(props.detail().episode.id)}
+                      />
+                    </View>
+                  </View>
+                );
+              }}
+            </If>
+
+            {/* Live Streaming Episode Q&A Reply */}
+            <If when={Boolean(liveChatStream())}>
               <If
-                when={Boolean(!aiImageBusy() && (liveChatStream()?.text.length ?? 0) > 0)}
+                when={Boolean((liveChatStream()?.text.length ?? 0) > 0)}
                 else={
                   <AiThinkingPill
-                    label={() =>
-                      aiImageBusy()
-                        ? "正在调用生图模型绘制图解…"
-                        : "AI 正在结合逐字稿思考…"
-                    }
-                    steps={() =>
-                      aiImageBusy()
-                        ? ["解析画图指令与比例", "调用已配置的生图模型渲染", "保存到本地并嵌入对话"]
-                        : ["检索节目逐字稿与时间戳", "流式生成回答"]
-                    }
+                    label={() => mediaBusyLabel() || "AI 正在结合逐字稿思考…"}
+                    steps={() => ["检索节目内容", "流式生成回答"]}
                   />
                 }
               >
@@ -1833,6 +1963,21 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
               </If>
             </If>
 
+            <If when={mediaImageGen.busy()}>
+              <ImageGenProgressBar
+                message={() => mediaImageGen.stageMessage()}
+                aspectRatio={() => mediaImageGen.currentJob()?.aspectRatio ?? mediaImageGen.ratio()}
+              />
+            </If>
+
+            <If when={Boolean(mediaImageGen.failedJob())}>
+              <ImageGenErrorCard
+                message={() => mediaImageGen.failedJob()?.error ?? "生图失败"}
+                onRetry={() => void mediaImageGen.retry()}
+                onDismiss={() => mediaImageGen.dismissError()}
+              />
+            </If>
+
             <If when={mediaVideoGen.busy()}>
               <VideoGenProgressBar
                 message={() => mediaVideoGen.stageMessage()}
@@ -1841,7 +1986,15 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
               />
             </If>
 
-            <If when={!liveChatStream() && !aiImageBusy() && !mediaVideoGen.busy() && combinedMediaChat().length > 0}>
+            <If when={Boolean(mediaVideoGen.failedJob())}>
+              <VideoGenErrorCard
+                message={() => mediaVideoGen.failedJob()?.error ?? "视频生成失败"}
+                onRetry={() => void mediaVideoGen.retry()}
+                onDismiss={() => mediaVideoGen.dismissError()}
+              />
+            </If>
+
+            <If when={!liveChatStream() && !liveChatPrep() && combinedMediaChat().length > 0}>
               <AiFollowUpChips
                 suggestions={() => ["提炼 3 条可执行建议", "这段观点有哪些局限？", "/视频 把这期节目核心洞见做成讲解短视频"]}
                 onPick={(p) => submitMediaQuestion(p)}
@@ -1866,15 +2019,18 @@ export function MediaCompanionPanel(props: MediaCompanionPanelProps) {
 
           {/* Unified ChatGPT / Qiaomu-agent Style Composer */}
           <AiUnifiedComposer
+            scope="media"
             value={() => questionInput()}
             onChange={(v) => questionInput.set(v)}
             onSubmit={() => submitMediaQuestion()}
-            placeholder={() => "向这期节目提问，或输入 /画图、/视频 描述…"}
-            busy={() => Boolean(liveChatStream()) || aiImageBusy() || mediaVideoGen.busy()}
+            placeholder={() => "向这期节目提问，或直接说「画一张 16:9 / 小红书图解」…"}
+            busy={() => Boolean(liveChatStream() || liveChatPrep())}
             mode={() => aiChatMode()}
             onModeChange={(m) => aiChatMode.set(m)}
-            ratio={() => aiImageRatio()}
-            onRatioChange={(r) => aiImageRatio.set(r)}
+            ratio={() => mediaImageGen.ratio()}
+            onRatioChange={(r) => mediaImageGen.setRatio(r)}
+            imageStyle={() => mediaImageGen.style()}
+            onImageStyleChange={(s) => mediaImageGen.setStyle(s)}
             onToggleVideoConfig={() => mediaVideoGen.popoverOpen.update((v) => !v)}
             videoConfigOpen={() => mediaVideoGen.popoverOpen()}
             quickPrompts={() => MEDIA_PROMPTS}

@@ -17,6 +17,7 @@ import type {
   BilingualOrder,
   BilingualStyle,
   HighlightItem,
+  ScannedWordItem,
 } from "../types";
 import {
   type ArticleImageItem,
@@ -24,6 +25,7 @@ import {
   prepareDocumentImages,
 } from "../utils/articleImages";
 import { extractTranslatableBlocks, type TranslatableBlock } from "../utils/bilingual";
+import { applyDifficultWordsToDocument } from "../utils/difficultWords";
 import { applyHighlightsToDocument } from "../utils/textHighlights";
 import { activeThemePalette } from "../utils/tokens";
 
@@ -39,6 +41,7 @@ export interface BilingualArticleBodyProps {
   fontSize: () => number;
   lineHeight: () => number;
   highlights: () => HighlightItem[];
+  difficultWords?: () => ScannedWordItem[];
   textStyles: () => TextViewProps["styles"];
   contextMenu: () => TextViewProps["contextMenu"];
   onSelectionChange: TextViewProps["onSelectionChange"];
@@ -278,7 +281,9 @@ export function BilingualArticleBody(props: BilingualArticleBodyProps) {
       inkColor: pal.ink,
     });
     const hl = props.highlights();
-    return hl.length > 0 ? applyHighlightsToDocument(doc, hl, scheme) : doc;
+    const withHl = hl.length > 0 ? applyHighlightsToDocument(doc, hl, scheme) : doc;
+    const dw = props.difficultWords?.() ?? [];
+    return dw.length > 0 ? applyDifficultWordsToDocument(withHl, dw, scheme) : withHl;
   });
 
   function toggleReveal(idx: number) {

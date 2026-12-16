@@ -8,6 +8,67 @@
 export type BilingualDisplayMode = "bilingual" | "zh" | "orig";
 export type BilingualOrder = "orig-first" | "zh-first";
 export type BilingualStyle = "subtle" | "tint" | "paper" | "blur";
+export type BilingualTranslateStyle = "standard" | "precision";
+export type EnglishLevel =
+  | "off"
+  | "vocab_only"
+  | "gaokao"
+  | "cet4"
+  | "cet6"
+  | "kaoyan"
+  | "toefl_ielts"
+  | "gre";
+
+export interface ScannedWordItem {
+  surface: string;
+  lemma: string;
+  kind: "vocab" | "difficult";
+  ipa: string;
+  meaning: string;
+  tagLabel: string;
+  rank: number;
+}
+
+export interface SentenceAnalysisChunk {
+  text: string;
+  role: string;
+  clause?: string;
+  isTrunk?: boolean;
+  note?: string;
+}
+
+export interface SentenceAnalysisObstacle {
+  span: string;
+  kind: string;
+  explanation: string;
+  restore?: string;
+}
+
+export interface SentenceAnalysisResult {
+  sentence: string;
+  translation: string;
+  trunk: string;
+  trunkZh: string;
+  chunks: SentenceAnalysisChunk[];
+  obstacles: SentenceAnalysisObstacle[];
+  summary: string;
+  engineLabel?: string;
+  cached?: boolean;
+}
+
+export interface WordMemoryTip {
+  kind: string;
+  content: string;
+}
+
+export interface WordMemoryTipsResult {
+  word: string;
+  cefr: string;
+  contextMeaning: string;
+  tips: WordMemoryTip[];
+  engineLabel?: string;
+  cached?: boolean;
+}
 export type SipThemeId = "frost-amber" | "pure-ink" | "cloud-indigo" | "bone-seal" | "celadon-rain";
 export type SipColorMode = "system" | "light" | "dark";
 export type SidebarSortMode = "manual" | "unread" | "name" | "recent";
@@ -755,6 +816,19 @@ export interface TaskStatus {
   updatedAt: number;
 }
 
+export interface ActivityHistoryRecord {
+  id: string;
+  kind: string;
+  title: string;
+  message: string;
+  status: "done" | "error";
+  targetKey?: string | null;
+  openLabel?: string | null;
+  artifactPath?: string | null;
+  revealLabel?: string | null;
+  updatedAt: number;
+}
+
 export interface SipSettings {
   rssOrigin: string;
   fontFamily: string;
@@ -793,9 +867,12 @@ export interface SipSettings {
   bilingualDefaultMode?: BilingualDisplayMode;
   bilingualOrder?: BilingualOrder;
   bilingualStyle?: BilingualStyle;
+  bilingualTranslateStyle?: BilingualTranslateStyle;
+  englishLevel?: EnglishLevel;
   posterAutoSave?: boolean;
   posterShowLogo?: boolean;
   posterDirectory?: string;
+  clipFolderPath?: string;
   posterRatio?: string;
   showRates?: Record<string,number>;
   readRate?: number|null;
@@ -923,6 +1000,7 @@ export type SettingsPrimarySectionId =
   | "appearance"
   | "reading"
   | "feeds"
+  | "folders"
   | "social"
   | "books"
   | "ai"

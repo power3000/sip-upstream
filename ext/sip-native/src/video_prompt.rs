@@ -217,9 +217,17 @@ pub fn build_stage_prompts(
    - 图片必须配合 `object-fit: cover` 或 `contain`（结合其横竖方向）+ 圆角画框/柔光投影/缓慢推镜缩放（`transform: scale(...)`），绝不拉伸变形。
 5. {font_note}
 6. {audio_mode_note}
-7. 视觉品质要求：
-   - 丰富细腻的背景层次（微妙径向光晕、纸纹/网格/几何氛围层，避免纯死黑或廉价彩虹渐变）。
-   - 每个分镜都应有**真正随时间 `t` 连续流动的动态元素**（例如 SVG 路径描边生长、卡片弹性入场、关键词高亮扩散、动态连线/波形/进度弧、原图微缩放），让每一秒都有生命力。
+7. 动效原语与视觉导演铁律（Motion Preamble — 必守）：
+   - 运行时已在 `<head>` 预注入全局工具 `window.SipStage`，**请直接调用**以减少样板代码并获得电影级弹性动效：
+     * `SipStage.progress(t, start, dur)` → 0..1 归一化进度
+     * `SipStage.easeOutExpo(p)` / `SipStage.easeOutBack(p)` / `SipStage.spring(p, stiffness=180, damping=18)` → 物理弹性曲线（**严禁对卡片/标题入场使用生硬线性 `linear`**）
+     * `SipStage.stagger(t, start, index, gap=0.10, dur=0.55)` → 多卡片依次错峰入场进度（推荐间隔 80~140ms）
+     * `SipStage.counter(el, from, to, p, fmtFn)` → 同步数字滚动计数
+     * `SipStage.drawPath(svgPathEl, p)` → 确定性 SVG 路径描边绘制（自动处理 `getTotalLength`）
+     * `SipStage.highlight(el, p)` → 关键词荧光笔扫过高亮（基于 `background-size`）
+     * `SipStage.camera(el, t, start, dur, {{ scaleFrom: 1, scaleTo: 1.06, xFrom: 0, xTo: -16, yFrom: 0, yTo: 0 }})` → 镜头推拉与 Ken Burns 运镜
+   - **单焦点节奏法则（Single-Focal Contract）**：同一时刻只让 1 个主视觉焦点抢戏，其余辅助卡片通过 `stagger` 错峰落位；文字克制（主标题 ≤ 10 字、卡片要点 ≤ 16 字），留出充足呼吸空间。
+   - **三层景深 + 持续微动（Ambient Idle）**：背景氛围层（微妙径向光晕/纸纹/几何网格，避免纯死黑或廉价彩虹渐变）+ 中景信息卡片 + 前景焦点高亮；即使卡片落位后，也要叠加 `Math.sin(t * 1.4)` 级别的极轻柔呼吸/光晕漂移，确保任意一帧都不死板。
    - 仅输出完整的 `<!DOCTYPE html>...</html>` 代码，不要附加解释文字。"#
     );
 
@@ -395,7 +403,131 @@ html, body {{
   font-weight: 500;
   color: rgba(236, 238, 245, 0.86);
 }}
-</style>"#
+</style>
+<script id="sip-stage-primitives">
+(function() {{
+  if (window.SipStage) return;
+  function clamp01(v) {{
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return n < 0 ? 0 : (n > 1 ? 1 : n);
+  }}
+  function progress(t, start, dur) {{
+    const d = Math.max(0.001, Number(dur) || 0.5);
+    return clamp01(((Number(t) || 0) - (Number(start) || 0)) / d);
+  }}
+  function easeOutExpo(p) {{
+    const x = clamp01(p);
+    return x >= 1 ? 1 : 1 - Math.pow(2, -10 * x);
+  }}
+  function easeOutBack(p, overshoot) {{
+    const x = clamp01(p);
+    const c1 = typeof overshoot === 'number' ? overshoot : 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+  }}
+  function spring(p, stiffness, damping) {{
+    const x = clamp01(p);
+    if (x <= 0) return 0;
+    if (x >= 1) return 1;
+    const k = Number(stiffness) || 180;
+    const d = Number(damping) || 18;
+    const omega = Math.sqrt(k);
+    const zeta = d / (2 * omega);
+    const t = x * 1.15;
+    if (zeta < 1) {{
+      const wd = omega * Math.sqrt(1 - zeta * zeta);
+      return 1 - Math.exp(-zeta * omega * t) * (Math.cos(wd * t) + (zeta * omega / wd) * Math.sin(wd * t));
+    }}
+    return 1 - Math.exp(-omega * t) * (1 + omega * t);
+  }}
+  function stagger(t, start, index, gap, dur) {{
+    const g = typeof gap === 'number' ? gap : 0.1;
+    const d = typeof dur === 'number' ? dur : 0.55;
+    return progress(t, (Number(start) || 0) + (Number(index) || 0) * g, d);
+  }}
+  function counter(el, from, to, p, fmt) {{
+    if (!el) return;
+    const e = easeOutExpo(p);
+    const val = (Number(from) || 0) + ((Number(to) || 0) - (Number(from) || 0)) * e;
+    el.textContent = typeof fmt === 'function' ? fmt(val) : String(Math.round(val));
+  }}
+  function drawPath(el, p) {{
+    if (!el || typeof el.getTotalLength !== 'function') return;
+    let len = Number(el.dataset.sipPathLen);
+    if (!Number.isFinite(len) || len <= 0) {{
+      try {{ len = el.getTotalLength(); }} catch (_) {{ len = 0; }}
+      if (len > 0) {{
+        el.dataset.sipPathLen = String(len);
+        el.style.strokeDasharray = String(len);
+      }}
+    }}
+    if (len > 0) {{
+      const x = clamp01(p);
+      el.style.strokeDashoffset = String((len * (1 - x)).toFixed(2));
+    }}
+  }}
+  function highlight(el, p) {{
+    if (!el) return;
+    const pct = (easeOutExpo(p) * 100).toFixed(1);
+    el.style.backgroundRepeat = 'no-repeat';
+    el.style.backgroundSize = pct + '% 100%';
+  }}
+  function camera(el, t, start, dur, opts) {{
+    if (!el) return;
+    const o = opts || {{}};
+    const p = easeOutExpo(progress(t, start, dur));
+    const s0 = typeof o.scaleFrom === 'number' ? o.scaleFrom : 1;
+    const s1 = typeof o.scaleTo === 'number' ? o.scaleTo : 1.05;
+    const x0 = typeof o.xFrom === 'number' ? o.xFrom : 0;
+    const x1 = typeof o.xTo === 'number' ? o.xTo : 0;
+    const y0 = typeof o.yFrom === 'number' ? o.yFrom : 0;
+    const y1 = typeof o.yTo === 'number' ? o.yTo : 0;
+    const s = s0 + (s1 - s0) * p;
+    const x = x0 + (x1 - x0) * p;
+    const y = y0 + (y1 - y0) * p;
+    el.style.transform = 'translate3d(' + x.toFixed(2) + 'px,' + y.toFixed(2) + 'px,0) scale(' + s.toFixed(4) + ')';
+  }}
+  function autoFit(root) {{
+    const scope = root || document.body;
+    if (!scope || !scope.querySelectorAll) return;
+    const nodes = scope.querySelectorAll('h1, h2, h3, .headline, .title, [data-autofit]');
+    for (let i = 0; i < nodes.length; i++) {{
+      const el = nodes[i];
+      if (!el || el.id === 'sip-sub-primary' || el.id === 'sip-sub-secondary') continue;
+      if (el.offsetParent === null) continue;
+      const cw = el.clientWidth;
+      const ch = el.clientHeight;
+      if (cw < 20 || ch < 12) continue;
+      let baseFs = Number(el.dataset.sipBaseFs);
+      if (!Number.isFinite(baseFs) || baseFs <= 0) {{
+        baseFs = parseFloat(window.getComputedStyle(el).fontSize) || 24;
+        el.dataset.sipBaseFs = String(baseFs);
+      }}
+      if (el.scrollWidth <= cw + 2 && el.scrollHeight <= ch + 2) continue;
+      let ratio = 0.94;
+      for (let step = 0; step < 5; step++) {{
+        el.style.fontSize = (baseFs * ratio).toFixed(1) + 'px';
+        if (el.scrollWidth <= cw + 2 && el.scrollHeight <= ch + 2) break;
+        ratio = Math.max(0.72, ratio - 0.06);
+      }}
+    }}
+  }}
+  window.SipStage = {{
+    clamp01: clamp01,
+    progress: progress,
+    easeOutExpo: easeOutExpo,
+    easeOutBack: easeOutBack,
+    spring: spring,
+    stagger: stagger,
+    counter: counter,
+    drawPath: drawPath,
+    highlight: highlight,
+    camera: camera,
+    autoFit: autoFit
+  }};
+}})();
+</script>"#
     );
 
     let body_inject = format!(
@@ -450,11 +582,28 @@ html, body {{
     hud.style.opacity = String(Math.min(fadeIn, fadeOut).toFixed(3));
   }}
 
+  let lastAutoFitScene = -1;
   window.__sipVideoSeek = function(t) {{
     if (userSeek) {{
       try {{ userSeek(t); }} catch (e) {{}}
     }}
     updateHud(t);
+    if (window.SipStage && typeof window.SipStage.autoFit === 'function') {{
+      const clamped = Math.max(0, Math.min(TOTAL, Number(t) || 0));
+      let sceneIdx = 0;
+      if (Array.isArray(CUES)) {{
+        for (let i = 0; i < CUES.length; i++) {{
+          if (clamped >= CUES[i].startSec && clamped <= CUES[i].endSec + 0.05) {{
+            sceneIdx = i;
+            break;
+          }}
+        }}
+      }}
+      if (sceneIdx !== lastAutoFitScene) {{
+        lastAutoFitScene = sceneIdx;
+        try {{ window.SipStage.autoFit(); }} catch (_) {{}}
+      }}
+    }}
   }};
 
   // Ensure CSS animations don't drift during offscreen frame stepping
