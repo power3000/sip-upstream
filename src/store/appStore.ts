@@ -6,6 +6,7 @@
  */
 import { colorScheme, computed, lifecycle, signal, Storage } from "nsh";
 import { checkForPackage, checkForUpdate } from "nsh/updater";
+import { platform } from "os";
 import { bumpSettingsWriteEpoch, getSettingsWriteEpoch, sipApi } from "../api/client";
 import { formatAiMemoryPrefix } from "../utils/aiMemoryPrompt";
 import type { AiArtifact } from "../utils/aiArtifacts";
@@ -238,6 +239,7 @@ export const availableUpdate = signal<{
 } | null>(null);
 
 export async function checkQuietUpdateOnStartup() {
+  if (platform() === "windows") return;
   try {
     const pkg = await checkForPackage({ locale: "zh-CN" }).catch(() => null);
     if (pkg) {
@@ -514,13 +516,28 @@ export async function resetTypographyScope(scope: "article" | "read" | "chat" | 
   notify("已恢复默认排版");
 }
 
-/** Returns true when at least one cloud LLM API key OR a ready local CLI Agent is configured. */
+/** Returns true when at least one cloud LLM API key, a configured/selected keyless provider (e.g. Magpie/Ollama), or a ready local CLI Agent is configured. */
 export const hasAiReady = computed<boolean>(() => {
   const u = unifiedSettings();
   const hasCloudKey = Boolean(u?.providers?.some((p) => p.hasKey));
   const hasReadyAgent = localAgents().some((a) => a.login === "ready");
-  const pickedAgent = activeChatProviderId().startsWith("cli-");
-  return hasCloudKey || hasReadyAgent || pickedAgent;
+  const curPid = activeChatProviderId();
+  const pickedReady =
+    curPid.startsWith("cli-") || isProviderReadyInSettings(u, curPid);
+  const sub = u?.subcast as Record<string, unknown> | undefined;
+  const defPid = typeof sub?.defaultProvider === "string" ? sub.defaultProvider.trim() : "";
+  const chatPid = typeof sub?.chatProvider === "string" ? sub.chatProvider.trim() : "";
+  const configuredReady =
+    isProviderReadyInSettings(u, defPid) || isProviderReadyInSettings(u, chatPid);
+  const hasConfiguredKeyless = Boolean(
+    u?.providers?.some(
+      (p) =>
+        !p.needsKey &&
+        (p.id === "magpie" || p.id === "lmstudio") &&
+        (p.model.trim().length > 0 || p.models.length > 0),
+    ),
+  );
+  return hasCloudKey || hasReadyAgent || pickedReady || configuredReady || hasConfiguredKeyless;
 });
 
 // ── Stream List State ─────────────────────────────────────────────────────────

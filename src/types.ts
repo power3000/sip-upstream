@@ -1130,7 +1130,7 @@ export interface BookAppearance {
   eink: boolean;
   showImages: boolean;
   translateTo: string;
-  translateEngine: "google" | "ai";
+  translateEngine: "auto" | "microsoft" | "google" | "google2" | "yandex" | "deepl" | "ai";
   importMode: "copy" | "link";
   customLibraryDir: string;
   customFonts: CustomFontEntry[];

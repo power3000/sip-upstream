@@ -13,6 +13,7 @@ import {
   openEpisode,
   selectChannel,
   sidebarVisible,
+  sipSettings,
 } from "../store/appStore";
 import { walk, kinds, type Filter, type Encounter } from "../store/walk";
 import { createWalkTranslation, walkLanguages } from "../store/walkTranslation";
@@ -156,6 +157,7 @@ function Content(p: { entry: Encounter }) {
   }
   const article = e.kind === "article";
   const tr = createWalkTranslation(e);
+  const origFirst = () => (sipSettings().bilingualOrder ?? "orig-first") === "orig-first";
   const duration = article ? "" : formatDuration(e.episode.duration);
   return (
     <View class="gap-4">
@@ -171,16 +173,20 @@ function Content(p: { entry: Encounter }) {
         </If>
       </View>
       <View class="gap-1.5">
-        <Text class={heading}>{tr.title()}</Text>
+        <Text class={heading}>{origFirst() && tr.titleOriginal() ? tr.titleOriginal() : tr.title()}</Text>
         <If when={!!tr.titleOriginal()}>
-          <Text class="text-[16px] font-medium leading-[24px] text-[#79736C] dark:text-[#BBB6AD]">{tr.titleOriginal()}</Text>
+          <Text class="text-[16px] font-medium leading-[24px] text-[#79736C] dark:text-[#BBB6AD]">
+            {origFirst() ? tr.title() : tr.titleOriginal()}
+          </Text>
         </If>
       </View>
       <If when={!!tr.summary()}>
         <View class="gap-2">
-          <Text class={body}>{tr.summary()}</Text>
+          <Text class={body}>{origFirst() && tr.summaryOriginal() ? tr.summaryOriginal() : tr.summary()}</Text>
           <If when={!!tr.summaryOriginal()}>
-            <Text class="text-[15px] leading-[24px] text-[#79736C] dark:text-[#BBB6AD]">{tr.summaryOriginal()}</Text>
+            <Text class="text-[15px] leading-[24px] text-[#79736C] dark:text-[#BBB6AD]">
+              {origFirst() ? tr.summary() : tr.summaryOriginal()}
+            </Text>
           </If>
         </View>
       </If>

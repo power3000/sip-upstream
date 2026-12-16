@@ -35,7 +35,7 @@ export const DEFAULT_BOOK_APPEARANCE: BookAppearance = {
   eink: false,
   showImages: true,
   translateTo: "zh-CN",
-  translateEngine: "google",
+  translateEngine: "auto",
   importMode: "copy",
   customLibraryDir: "",
   customFonts: [],

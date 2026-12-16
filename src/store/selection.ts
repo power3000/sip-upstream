@@ -44,7 +44,7 @@ export type Passage={
   quote:Quote;
   sentence:string;
   end?:number;
-  engine?:"google"|"ai";
+  engine?: "auto" | "microsoft" | "google" | "google2" | "yandex" | "deepl" | "ai";
   target?:string;
   onSaved?:()=>void;
 };

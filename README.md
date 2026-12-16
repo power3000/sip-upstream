@@ -115,6 +115,25 @@ bash scripts/dev.sh
 
 看到三栏阅读窗口后，打开「电子书架」检查示例书。开发运行默认使用日常数据目录，需要隔离时先设置 `SIP_DATA_DIR` 和 `SUBCAST_DATA_DIR`。部分集成测试需要联网。
 
+### Windows 源码构建与增强特性
+
+本分支（[power3000/sip](https://github.com/power3000/sip)）已完成 Windows 桌面端适配，可直接编译 Release 绿色包：
+
+1. **环境要求**：Visual Studio MSVC C++ 构建工具、CMake、Python 3、Rust、`LLVM 18`（设置 `LIBCLANG_PATH` 指向 LLVM 18 `bin` 目录以兼容 `bindgen 0.71.1`），以及 Native Shell（`nsh 0.9.0`：`irm https://nsh.dev/install.ps1 | iex`）。
+2. **准备资源与构建**：
+   ```powershell
+   python scripts/pack-hackerbooks.py --sample
+   $env:LIBCLANG_PATH = "C:\Users\$env:USERNAME\AppData\Local\llvm18\bin"
+   nsh check
+   nsh package --target windows
+   ```
+   产物位于 `.nsh\out\Sip\`（含 `Sip.exe`）与 `.nsh\out\Sip-0.3.5-windows-x86_64.zip`。
+3. **Windows 适配与增强**：
+   - **窗口标题栏**：Windows 下自动使用系统原生标题栏，避免右上角窗口控制按钮遮挡工具栏；并屏蔽上游 macOS `.nshpkg` 增量热更新覆盖。
+   - **免密钥 AI 接口支持**：已配置或选定 Magpie / LM Studio / Ollama 等免密钥接口后，阅读器与伴读可直接展示完整 AI 助手对话界面。
+   - **高速多引擎免费翻译**：新增 **智能切换 / 微软翻译 (Edge) / Google / Google2 / Yandex / DeepL 免费** 引擎，支持原生数组批量翻译、8 路并发与 5 分钟失败端点熔断冷却，避免直连 Google 超时阻塞。
+   - **文章与漫步双语顺序**：在「设置 › 阅读、双语与输出」提供「文章与漫步双语顺序」（`原文在上` / `中文在上`），随机漫步默认原文在上、中文在下。
+
 **源码版与安装包的区别**　音视频、转写与词典底层核心 `subcast-core`（含词典资源）已直接内嵌在 Sip 仓库（`ext/subcast-core/`）中，无需额外克隆 `../subcast`；准备脚本仅校验内嵌核心并生成 6 条 Hacker Books 示例书目。完整榜单的第三方封面和书评没有随源码分发。它与书架里的 6 本完整 EPUB 是两套独立数据。
 
 <details>

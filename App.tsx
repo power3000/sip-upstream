@@ -6,7 +6,10 @@
  */
 import { mount } from "nsh";
 import { Window } from "nsh/desktop";
+import { platform } from "os";
 import { SipShell } from "./src/components/SipShell";
+
+const isWindows = platform() === "windows";
 
 mount(() => (
   <Window
@@ -14,7 +17,7 @@ mount(() => (
     title="Sip · 细品"
     defaultSize={{ width: 1380, height: 860 }}
     minSize={{ width: 980, height: 640 }}
-    titleBar={{ style: "hidden", height: 36 }}
+    titleBar={isWindows ? { style: "default" } : { style: "hidden", height: 36 }}
   >
     <SipShell />
   </Window>

@@ -1,44 +1,404 @@
-//! Free machine translation for when the user has not set up a model of their own: Google Translate's public
-//! `client=gtx` endpoint (the same one elon.qiaomu.ai uses). Mainland China often cannot reach googleapis.com
-//! directly, so a small rate-limited relay on elon.qiaomu.ai is tried second. Results are cached in SQLite.
+//! Fast multi-engine free machine translation (Microsoft Edge, Google2, Google, Yandex Free, DeepL Free,
+//! plus elon.qiaomu.ai relay fallback) with per-endpoint cooldowns and native batching.
 use crate::net;
 use anyhow::{anyhow, Result};
 use futures_util::stream::{self, StreamExt};
-use serde_json::Value;
+use parking_lot::{Mutex, RwLock};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-const DIRECT: &str = "https://translate.googleapis.com/translate_a/single";
+const GOOGLE_DIRECT: &str = "https://translate.googleapis.com/translate_a/single";
+const GOOGLE2_URL: &str = "https://translate-pa.googleapis.com/v1/translateHtml";
+const GOOGLE2_KEY: &str = "AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520";
+const MICROSOFT_URL: &str = "https://edge.microsoft.com/translate/translatetext";
+const YANDEX_FREE_URL: &str = "https://translate.yandex.net/api/v1/tr.json/translate";
+const DEEPL_FREE_URL: &str = "https://www2.deepl.com/jsonrpc";
 const RELAY: &str = "https://elon.qiaomu.ai/api/tr";
+
 /// The relay rejects query strings of 1200+ characters, so its chunks stay small.
 const RELAY_CHUNK: usize = 300;
 const DIRECT_CHUNK: usize = 3500;
+const BATCH_ARRAY_MAX_ITEMS: usize = 25;
+const BATCH_ARRAY_MAX_CHARS: usize = 3500;
+const FAST_TIMEOUT: Duration = Duration::from_secs(5);
+const COOLDOWN_TTL: Duration = Duration::from_secs(300);
 
-fn parse(v: &Value) -> Option<String> {
-    let parts = v.get(0)?.as_array()?;
-    let text: String = parts.iter().filter_map(|p| p.get(0).and_then(Value::as_str)).collect();
-    (!text.is_empty()).then_some(text)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeEngine {
+    Auto,
+    Microsoft,
+    Google,
+    Google2,
+    Yandex,
+    Deepl,
 }
 
-async fn direct(text: &str, tl: &str) -> Result<String> {
+impl FreeEngine {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "microsoft" | "bing" | "edge" => Self::Microsoft,
+            "google" => Self::Google,
+            "google2" => Self::Google2,
+            "yandex" | "yandexfree" => Self::Yandex,
+            "deepl" | "deeplfree" => Self::Deepl,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Microsoft => "microsoft",
+            Self::Google => "google",
+            Self::Google2 => "google2",
+            Self::Yandex => "yandex",
+            Self::Deepl => "deepl",
+        }
+    }
+}
+
+static DEFAULT_ENGINE: OnceLock<RwLock<FreeEngine>> = OnceLock::new();
+
+fn default_engine_lock() -> &'static RwLock<FreeEngine> {
+    DEFAULT_ENGINE.get_or_init(|| RwLock::new(FreeEngine::Auto))
+}
+
+pub fn default_engine() -> FreeEngine {
+    *default_engine_lock().read()
+}
+
+pub fn set_default_engine_str(raw: &str) {
+    *default_engine_lock().write() = FreeEngine::parse(raw);
+}
+
+static COOLDOWNS: OnceLock<Mutex<HashMap<&'static str, Instant>>> = OnceLock::new();
+
+fn cooldowns() -> &'static Mutex<HashMap<&'static str, Instant>> {
+    COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn is_endpoint_cooled_down(key: &'static str) -> bool {
+    let mut map = cooldowns().lock();
+    if let Some(&until) = map.get(key) {
+        if Instant::now() < until {
+            return true;
+        }
+        map.remove(key);
+    }
+    false
+}
+
+pub fn mark_endpoint_failed(key: &'static str) {
+    cooldowns()
+        .lock()
+        .insert(key, Instant::now() + COOLDOWN_TTL);
+}
+
+pub fn clear_endpoint_cooldown(key: &'static str) {
+    cooldowns().lock().remove(key);
+}
+
+fn parse_google_gtx(v: &Value) -> Option<(String, String)> {
+    let parts = v.get(0)?.as_array()?;
+    let text: String = parts
+        .iter()
+        .filter_map(|p| p.get(0).and_then(Value::as_str))
+        .collect();
+    if text.is_empty() {
+        return None;
+    }
+    let detected = v.get(2).and_then(Value::as_str).unwrap_or("").to_string();
+    Some((text, detected))
+}
+
+async fn google_direct(text: &str, tl: &str) -> Result<(String, String)> {
     let res = net::client()
-        .post(DIRECT)
+        .post(GOOGLE_DIRECT)
         .query(&[("client", "gtx"), ("sl", "auto"), ("dt", "t"), ("tl", tl)])
         .form(&[("q", text)])
-        .timeout(std::time::Duration::from_secs(12))
+        .timeout(FAST_TIMEOUT)
         .send()
-        .await?;
-    if !res.status().is_success() { return Err(anyhow!("谷歌翻译返回 {}", res.status().as_u16())); }
-    parse(&res.json().await?).ok_or_else(|| anyhow!("谷歌翻译没有返回内容"))
+        .await
+        .map_err(|e| {
+            mark_endpoint_failed("google_direct");
+            e
+        })?;
+    if !res.status().is_success() {
+        mark_endpoint_failed("google_direct");
+        return Err(anyhow!("谷歌翻译返回 {}", res.status().as_u16()));
+    }
+    let json: Value = res.json().await?;
+    clear_endpoint_cooldown("google_direct");
+    parse_google_gtx(&json).ok_or_else(|| anyhow!("谷歌翻译没有返回内容"))
 }
 
-async fn relay(text: &str, tl: &str) -> Result<String> {
+async fn google_relay(text: &str, tl: &str) -> Result<(String, String)> {
     let res = net::client()
         .get(RELAY)
         .query(&[("tl", tl), ("q", text)])
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(8))
         .send()
         .await?;
-    if !res.status().is_success() { return Err(anyhow!("翻译服务返回 {}", res.status().as_u16())); }
-    parse(&res.json().await?).ok_or_else(|| anyhow!("翻译服务没有返回内容"))
+    if !res.status().is_success() {
+        return Err(anyhow!("翻译服务返回 {}", res.status().as_u16()));
+    }
+    let json: Value = res.json().await?;
+    parse_google_gtx(&json).ok_or_else(|| anyhow!("翻译服务没有返回内容"))
+}
+
+fn map_microsoft_lang(tl: &str) -> &str {
+    match tl.trim() {
+        "zh-CN" | "zh" | "zh-Hans" => "zh-Hans",
+        "zh-TW" | "zh-Hant" => "zh-Hant",
+        other => other,
+    }
+}
+
+async fn microsoft_batch(lines: &[String], tl: &str) -> Result<Vec<(String, String)>> {
+    let target = map_microsoft_lang(tl);
+    let res = net::client()
+        .post(MICROSOFT_URL)
+        .query(&[("from", ""), ("to", target), ("isEnterpriseClient", "false")])
+        .header("Content-Type", "application/json")
+        .json(&lines)
+        .timeout(FAST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            mark_endpoint_failed("microsoft");
+            e
+        })?;
+    if !res.status().is_success() {
+        mark_endpoint_failed("microsoft");
+        return Err(anyhow!("微软翻译返回 {}", res.status().as_u16()));
+    }
+    let arr: Vec<Value> = res.json().await?;
+    if arr.len() != lines.len() {
+        return Err(anyhow!("微软翻译返回数量不匹配"));
+    }
+    clear_endpoint_cooldown("microsoft");
+    let mut out = Vec::with_capacity(lines.len());
+    for item in arr {
+        let text = item["translations"]
+            .as_array()
+            .map(|ts| {
+                ts.iter()
+                    .filter_map(|t| t["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let detected = item["detectedLanguage"]["language"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        out.push((text.trim().to_string(), detected));
+    }
+    Ok(out)
+}
+
+async fn google2_batch(lines: &[String], tl: &str) -> Result<Vec<(String, String)>> {
+    let body = json!([[lines, "auto", tl], "wt_lib"]);
+    let res = net::client()
+        .post(GOOGLE2_URL)
+        .header("Content-Type", "application/json+protobuf")
+        .header("X-Goog-API-Key", GOOGLE2_KEY)
+        .json(&body)
+        .timeout(FAST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            mark_endpoint_failed("google2");
+            e
+        })?;
+    if !res.status().is_success() {
+        mark_endpoint_failed("google2");
+        return Err(anyhow!("Google2 翻译返回 {}", res.status().as_u16()));
+    }
+    let data: Value = res.json().await?;
+    let translated = data
+        .get(0)
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Google2 翻译返回格式异常"))?;
+    if translated.len() != lines.len() {
+        return Err(anyhow!("Google2 翻译返回数量不匹配"));
+    }
+    clear_endpoint_cooldown("google2");
+    let langs = data.get(1).and_then(Value::as_array);
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, item) in translated.iter().enumerate() {
+        let t = item.as_str().unwrap_or("").trim().to_string();
+        let det = langs
+            .and_then(|a| a.get(i))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        out.push((t, det));
+    }
+    Ok(out)
+}
+
+fn map_yandex_lang(tl: &str) -> &str {
+    let lower = tl.trim().to_ascii_lowercase();
+    if lower.starts_with("zh") {
+        "zh"
+    } else if lower.starts_with("en") {
+        "en"
+    } else if lower.starts_with("ja") {
+        "ja"
+    } else {
+        tl.trim()
+    }
+}
+
+async fn yandex_single(text: &str, tl: &str) -> Result<(String, String)> {
+    let id = format!("{}-0-0", uuid::Uuid::new_v4().simple());
+    let target = map_yandex_lang(tl);
+    let res = net::client()
+        .post(YANDEX_FREE_URL)
+        .query(&[
+            ("id", id.as_str()),
+            ("srv", "android"),
+            ("source_lang", "auto"),
+            ("target_lang", target),
+            ("text", text),
+        ])
+        .timeout(FAST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            mark_endpoint_failed("yandex");
+            e
+        })?;
+    if !res.status().is_success() {
+        mark_endpoint_failed("yandex");
+        return Err(anyhow!("Yandex 翻译返回 {}", res.status().as_u16()));
+    }
+    let data: Value = res.json().await?;
+    let translated = data["text"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if translated.is_empty() {
+        return Err(anyhow!("Yandex 翻译没有返回内容"));
+    }
+    clear_endpoint_cooldown("yandex");
+    let detected = data["lang"]
+        .as_str()
+        .and_then(|s| s.split('-').next())
+        .unwrap_or("")
+        .to_string();
+    Ok((translated, detected))
+}
+
+static DEEPL_ID: AtomicU64 = AtomicU64::new(4200000);
+
+async fn deepl_single(text: &str, tl: &str) -> Result<(String, String)> {
+    let lower = tl.trim().to_ascii_lowercase();
+    let target_lang = if lower.starts_with("zh") {
+        "ZH"
+    } else if lower.starts_with("ja") {
+        "JA"
+    } else {
+        "EN"
+    };
+    let i_count = text.bytes().filter(|&b| b == b'i').count() as u64 + 1;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let timestamp = now_ms + (i_count - (now_ms % i_count));
+    let id = DEEPL_ID.fetch_add(1, Ordering::Relaxed);
+    let mut common = json!({
+        "wasSpoken": false,
+        "transcribe_as": "",
+    });
+    if lower == "zh-cn" || lower == "zh" {
+        common["regionalVariant"] = json!("zh-Hans");
+    } else if lower == "zh-tw" {
+        common["regionalVariant"] = json!("zh-Hant");
+    }
+    let body = json!({
+        "jsonrpc": "2.0",
+        "method": "LMT_handle_texts",
+        "params": {
+            "splitting": "newlines",
+            "lang": {
+                "target_lang": target_lang,
+                "source_lang_user_selected": "auto"
+            },
+            "commonJobParams": common,
+            "id": id,
+            "timestamp": timestamp,
+            "texts": [{ "text": text, "requestAlternatives": 1 }]
+        }
+    });
+    let res = net::client()
+        .post(DEEPL_FREE_URL)
+        .header("Content-Type", "application/json")
+        .header("Accept", "*/*")
+        .header("x-app-os-name", "iOS")
+        .header("x-app-os-version", "16.3.0")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("x-app-device", "iPhone13,2")
+        .header("User-Agent", "DeepL-iOS/2.9.1 iOS 16.3.0 (iPhone13,2)")
+        .header("x-app-build", "510265")
+        .header("x-app-version", "2.9.1")
+        .json(&body)
+        .timeout(FAST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            mark_endpoint_failed("deepl");
+            e
+        })?;
+    if !res.status().is_success() {
+        mark_endpoint_failed("deepl");
+        return Err(anyhow!("DeepL 免费翻译返回 {}", res.status().as_u16()));
+    }
+    let data: Value = res.json().await?;
+    let translated = data["result"]["texts"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if translated.is_empty() {
+        return Err(anyhow!("DeepL 免费翻译没有返回内容"));
+    }
+    clear_endpoint_cooldown("deepl");
+    let detected = data["result"]["lang"].as_str().unwrap_or("").to_string();
+    Ok((translated, detected))
+}
+
+fn chunk_array(lines: &[String]) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut chars = 0usize;
+    for l in lines {
+        let len = l.chars().count();
+        if !cur.is_empty() && (cur.len() >= BATCH_ARRAY_MAX_ITEMS || chars + len > BATCH_ARRAY_MAX_CHARS) {
+            out.push(std::mem::take(&mut cur));
+            chars = 0;
+        }
+        chars += len;
+        cur.push(l.clone());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// Groups lines into requests of at most `max` characters (a single longer line goes alone, cut if needed).
@@ -49,16 +409,20 @@ fn chunks(lines: &[String], max: usize) -> Vec<Vec<String>> {
     for l in lines {
         let l: String = l.replace('\n', " ").chars().take(max).collect();
         let n = l.chars().count() + 1;
-        if !cur.is_empty() && size + n > max { out.push(std::mem::take(&mut cur)); size = 0; }
+        if !cur.is_empty() && size + n > max {
+            out.push(std::mem::take(&mut cur));
+            size = 0;
+        }
         size += n;
         cur.push(l);
     }
-    if !cur.is_empty() { out.push(cur); }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
     out
 }
 
 fn parse_marker_at(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    // Matches `[N]` or UTF-8 `【N】` (optionally with spaces around N).
     let (after_open, full_width) = if bytes[i] == b'[' {
         (i + 1, false)
     } else if bytes[i..].starts_with("【".as_bytes()) {
@@ -67,12 +431,20 @@ fn parse_marker_at(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
         return None;
     };
     let mut j = after_open;
-    while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+    while j < bytes.len() && bytes[j] == b' ' {
+        j += 1;
+    }
     let d_start = j;
-    while j < bytes.len() && bytes[j].is_ascii_digit() { j += 1; }
-    if j == d_start { return None; }
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == d_start {
+        return None;
+    }
     let idx: usize = std::str::from_utf8(&bytes[d_start..j]).ok()?.parse().ok()?;
-    while j < bytes.len() && bytes[j] == b' ' { j += 1; }
+    while j < bytes.len() && bytes[j] == b' ' {
+        j += 1;
+    }
     let end = if !full_width && bytes.get(j) == Some(&b']') {
         j + 1
     } else if full_width && bytes[j..].starts_with("】".as_bytes()) {
@@ -85,7 +457,9 @@ fn parse_marker_at(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
 
 /// Parses `[0] ... [1] ...` anchored output even if the translator merged lines onto one line or wrapped them.
 fn parse_anchored(text: &str, count: usize) -> Option<Vec<String>> {
-    if count <= 1 { return None; }
+    if count <= 1 {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut hits: Vec<(usize, usize, usize)> = Vec::new();
     let mut expected = 0usize;
@@ -102,11 +476,17 @@ fn parse_anchored(text: &str, count: usize) -> Option<Vec<String>> {
         let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
     }
-    if hits.len() != count { return None; }
+    if hits.len() != count {
+        return None;
+    }
     let mut out = Vec::with_capacity(count);
     for k in 0..hits.len() {
         let content_start = hits[k].2;
-        let content_end = if k + 1 < hits.len() { hits[k + 1].1 } else { text.len() };
+        let content_end = if k + 1 < hits.len() {
+            hits[k + 1].1
+        } else {
+            text.len()
+        };
         let piece = text[content_start..content_end]
             .lines()
             .map(str::trim)
@@ -118,9 +498,13 @@ fn parse_anchored(text: &str, count: usize) -> Option<Vec<String>> {
     Some(out)
 }
 
-async fn translate_group(lines: &[String], tl: &str, use_relay: bool) -> Result<Vec<String>> {
+async fn translate_group_google(lines: &[String], tl: &str, use_relay: bool) -> Result<Vec<String>> {
     if lines.len() == 1 {
-        let text = if use_relay { relay(&lines[0], tl).await? } else { direct(&lines[0], tl).await? };
+        let (text, _) = if use_relay {
+            google_relay(&lines[0], tl).await?
+        } else {
+            google_direct(&lines[0], tl).await?
+        };
         return Ok(vec![text.trim().to_string()]);
     }
     let joined = lines
@@ -129,7 +513,11 @@ async fn translate_group(lines: &[String], tl: &str, use_relay: bool) -> Result<
         .map(|(i, l)| format!("[{i}] {l}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let text = if use_relay { relay(&joined, tl).await? } else { direct(&joined, tl).await? };
+    let (text, _) = if use_relay {
+        google_relay(&joined, tl).await?
+    } else {
+        google_direct(&joined, tl).await?
+    };
     if let Some(parsed) = parse_anchored(&text, lines.len()) {
         return Ok(parsed);
     }
@@ -137,7 +525,10 @@ async fn translate_group(lines: &[String], tl: &str, use_relay: bool) -> Result<
         .split('\n')
         .map(|s| {
             let trimmed = s.trim();
-            if let Some((_, end)) = (!trimmed.is_empty()).then(|| parse_marker_at(trimmed.as_bytes(), 0)).flatten() {
+            if let Some((_, end)) = (!trimmed.is_empty())
+                .then(|| parse_marker_at(trimmed.as_bytes(), 0))
+                .flatten()
+            {
                 trimmed[end..].trim().to_string()
             } else {
                 trimmed.to_string()
@@ -147,92 +538,295 @@ async fn translate_group(lines: &[String], tl: &str, use_relay: bool) -> Result<
     if parts.len() == lines.len() {
         return Ok(parts);
     }
-    // Marker count/lines mismatched: fall back concurrently per line without anchors.
     let single_tl = tl.to_string();
     let results: Vec<Result<String>> = stream::iter(lines.iter().cloned())
         .map(|l| {
             let tl = single_tl.clone();
             async move {
-                let t = if use_relay { relay(&l, &tl).await? } else { direct(&l, &tl).await? };
+                let (t, _) = if use_relay {
+                    google_relay(&l, &tl).await?
+                } else {
+                    google_direct(&l, &tl).await?
+                };
                 Ok(t.trim().to_string())
             }
         })
-        .buffered(4)
+        .buffered(8)
         .collect()
         .await;
     results.into_iter().collect()
 }
 
-/// Translates each line into `tl` ("zh-CN" or "en"). Lines come back concurrently and in the same order.
-pub async fn translate_lines(lines: &[String], tl: &str) -> Result<Vec<String>> {
-    if lines.is_empty() { return Ok(vec![]); }
-    let groups = chunks(lines, DIRECT_CHUNK);
-    if groups.is_empty() { return Ok(vec![]); }
+async fn run_microsoft_lines(lines: &[String], tl: &str) -> Result<Vec<String>> {
+    let batches = chunk_array(lines);
+    let tl_owned = tl.to_string();
+    let res: Vec<Result<Vec<String>>> = stream::iter(batches)
+        .map(|b| {
+            let t = tl_owned.clone();
+            async move {
+                let pairs = microsoft_batch(&b, &t).await?;
+                Ok(pairs.into_iter().map(|(s, _)| s).collect())
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await;
     let mut out = Vec::with_capacity(lines.len());
-    let mut use_relay = false;
-
-    // Probe chunk 0 to lock direct vs relay routing quickly before fanning out.
-    let first = &groups[0];
-    match translate_group(first, tl, false).await {
-        Ok(t) => out.extend(t),
-        Err(_) => {
-            use_relay = true;
-            let relay_groups = chunks(first, RELAY_CHUNK);
-            let relay_res: Vec<Result<Vec<String>>> = stream::iter(relay_groups)
-                .map(|small| async move {
-                    translate_group(&small, tl, true)
-                        .await
-                        .map_err(|e| anyhow!("翻译失败（{e}），请检查网络或在设置里配置代理"))
-                })
-                .buffered(4)
-                .collect()
-                .await;
-            for r in relay_res { out.extend(r?); }
-        }
+    for r in res {
+        out.extend(r?);
     }
+    Ok(out)
+}
 
-    if groups.len() == 1 {
-        return Ok(out);
+async fn run_google2_lines(lines: &[String], tl: &str) -> Result<Vec<String>> {
+    let batches = chunk_array(lines);
+    let tl_owned = tl.to_string();
+    let res: Vec<Result<Vec<String>>> = stream::iter(batches)
+        .map(|b| {
+            let t = tl_owned.clone();
+            async move {
+                let pairs = google2_batch(&b, &t).await?;
+                Ok(pairs.into_iter().map(|(s, _)| s).collect())
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await;
+    let mut out = Vec::with_capacity(lines.len());
+    for r in res {
+        out.extend(r?);
+    }
+    Ok(out)
+}
+
+async fn run_google_lines(lines: &[String], tl: &str, allow_cooldown_skip: bool) -> Result<Vec<String>> {
+    let groups = chunks(lines, DIRECT_CHUNK);
+    if groups.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut use_relay = allow_cooldown_skip && is_endpoint_cooled_down("google_direct");
+
+    if !use_relay {
+        let first = &groups[0];
+        match translate_group_google(first, tl, false).await {
+            Ok(t) => out.extend(t),
+            Err(_) => {
+                use_relay = true;
+                let relay_groups = chunks(first, RELAY_CHUNK);
+                let relay_res: Vec<Result<Vec<String>>> = stream::iter(relay_groups)
+                    .map(|small| async move { translate_group_google(&small, tl, true).await })
+                    .buffered(6)
+                    .collect()
+                    .await;
+                for r in relay_res {
+                    out.extend(r?);
+                }
+            }
+        }
+        if groups.len() == 1 {
+            return Ok(out);
+        }
     }
 
     if !use_relay {
         let rest_results: Vec<Result<Vec<String>>> = stream::iter(groups.into_iter().skip(1))
             .map(|group| async move {
-                match translate_group(&group, tl, false).await {
+                match translate_group_google(&group, tl, false).await {
                     Ok(t) => Ok(t),
                     Err(_) => {
                         let mut fallback = Vec::with_capacity(group.len());
                         for small in chunks(&group, RELAY_CHUNK) {
-                            fallback.extend(
-                                translate_group(&small, tl, true)
-                                    .await
-                                    .map_err(|e| anyhow!("翻译失败（{e}），请检查网络或在设置里配置代理"))?,
-                            );
+                            fallback.extend(translate_group_google(&small, tl, true).await?);
                         }
                         Ok(fallback)
                     }
                 }
             })
+            .buffered(8)
+            .collect()
+            .await;
+        for r in rest_results {
+            out.extend(r?);
+        }
+    } else {
+        let remaining: Vec<String> = if out.is_empty() {
+            lines.to_vec()
+        } else {
+            groups.into_iter().skip(1).flatten().collect()
+        };
+        let relay_groups = chunks(&remaining, RELAY_CHUNK);
+        let relay_res: Vec<Result<Vec<String>>> = stream::iter(relay_groups)
+            .map(|small| async move { translate_group_google(&small, tl, true).await })
             .buffered(6)
             .collect()
             .await;
-        for r in rest_results { out.extend(r?); }
-    } else {
-        let remaining_lines: Vec<String> = groups.into_iter().skip(1).flatten().collect();
-        let relay_groups = chunks(&remaining_lines, RELAY_CHUNK);
-        let relay_res: Vec<Result<Vec<String>>> = stream::iter(relay_groups)
-            .map(|small| async move {
-                translate_group(&small, tl, true)
-                    .await
-                    .map_err(|e| anyhow!("翻译失败（{e}），请检查网络或在设置里配置代理"))
-            })
-            .buffered(4)
-            .collect()
-            .await;
-        for r in relay_res { out.extend(r?); }
+        for r in relay_res {
+            out.extend(r?);
+        }
     }
-
     Ok(out)
+}
+
+async fn run_yandex_lines(lines: &[String], tl: &str) -> Result<Vec<String>> {
+    let tl_owned = tl.to_string();
+    let res: Vec<Result<String>> = stream::iter(lines.iter().cloned())
+        .map(|l| {
+            let t = tl_owned.clone();
+            async move { Ok(yandex_single(&l, &t).await?.0) }
+        })
+        .buffered(8)
+        .collect()
+        .await;
+    res.into_iter().collect()
+}
+
+async fn run_deepl_lines(lines: &[String], tl: &str) -> Result<Vec<String>> {
+    let tl_owned = tl.to_string();
+    let res: Vec<Result<String>> = stream::iter(lines.iter().cloned())
+        .map(|l| {
+            let t = tl_owned.clone();
+            async move { Ok(deepl_single(&l, &t).await?.0) }
+        })
+        .buffered(6)
+        .collect()
+        .await;
+    res.into_iter().collect()
+}
+
+fn engine_order(engine: FreeEngine) -> &'static [FreeEngine] {
+    match engine {
+        FreeEngine::Auto => &[
+            FreeEngine::Microsoft,
+            FreeEngine::Google2,
+            FreeEngine::Google,
+            FreeEngine::Yandex,
+            FreeEngine::Deepl,
+        ],
+        FreeEngine::Microsoft => &[
+            FreeEngine::Microsoft,
+            FreeEngine::Google2,
+            FreeEngine::Google,
+            FreeEngine::Yandex,
+        ],
+        FreeEngine::Google => &[
+            FreeEngine::Google,
+            FreeEngine::Microsoft,
+            FreeEngine::Google2,
+            FreeEngine::Yandex,
+        ],
+        FreeEngine::Google2 => &[
+            FreeEngine::Google2,
+            FreeEngine::Microsoft,
+            FreeEngine::Google,
+            FreeEngine::Yandex,
+        ],
+        FreeEngine::Yandex => &[
+            FreeEngine::Yandex,
+            FreeEngine::Microsoft,
+            FreeEngine::Google,
+        ],
+        FreeEngine::Deepl => &[
+            FreeEngine::Deepl,
+            FreeEngine::Microsoft,
+            FreeEngine::Google,
+        ],
+    }
+}
+
+fn cooldown_key(engine: FreeEngine) -> Option<&'static str> {
+    match engine {
+        FreeEngine::Microsoft => Some("microsoft"),
+        FreeEngine::Google2 => Some("google2"),
+        FreeEngine::Yandex => Some("yandex"),
+        FreeEngine::Deepl => Some("deepl"),
+        FreeEngine::Google | FreeEngine::Auto => None,
+    }
+}
+
+/// Translates each line into `tl` ("zh-CN" or "en") using the configured default free engine.
+pub async fn translate_lines(lines: &[String], tl: &str) -> Result<Vec<String>> {
+    translate_lines_with_engine(lines, tl, default_engine()).await
+}
+
+/// Translates each line into `tl` using the requested free engine with fast fallback.
+pub async fn translate_lines_with_engine(
+    lines: &[String],
+    tl: &str,
+    engine: FreeEngine,
+) -> Result<Vec<String>> {
+    if lines.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut last_err = None;
+    for (idx, &candidate) in engine_order(engine).iter().enumerate() {
+        let explicit = idx == 0 && engine != FreeEngine::Auto;
+        if !explicit {
+            if let Some(key) = cooldown_key(candidate) {
+                if is_endpoint_cooled_down(key) {
+                    continue;
+                }
+            }
+        }
+        let res = match candidate {
+            FreeEngine::Microsoft => run_microsoft_lines(lines, tl).await,
+            FreeEngine::Google2 => run_google2_lines(lines, tl).await,
+            FreeEngine::Google | FreeEngine::Auto => run_google_lines(lines, tl, !explicit).await,
+            FreeEngine::Yandex => run_yandex_lines(lines, tl).await,
+            FreeEngine::Deepl => run_deepl_lines(lines, tl).await,
+        };
+        match res {
+            Ok(v) if v.len() == lines.len() => return Ok(v),
+            Ok(_) => last_err = Some(anyhow!("翻译结果数量不匹配")),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("翻译失败，请检查网络或代理设置")))
+}
+
+/// Translates a single text with the requested free engine, returning `(translation, detected_lang)`.
+pub async fn translate_single_with_engine(
+    text: &str,
+    tl: &str,
+    engine: FreeEngine,
+) -> Result<(String, String)> {
+    let mut last_err = None;
+    for (idx, &candidate) in engine_order(engine).iter().enumerate() {
+        let explicit = idx == 0 && engine != FreeEngine::Auto;
+        if !explicit {
+            if let Some(key) = cooldown_key(candidate) {
+                if is_endpoint_cooled_down(key) {
+                    continue;
+                }
+            }
+        }
+        let res = match candidate {
+            FreeEngine::Microsoft => microsoft_batch(&[text.to_string()], tl)
+                .await
+                .and_then(|mut v| v.pop().ok_or_else(|| anyhow!("微软翻译空返回"))),
+            FreeEngine::Google2 => google2_batch(&[text.to_string()], tl)
+                .await
+                .and_then(|mut v| v.pop().ok_or_else(|| anyhow!("Google2 空返回"))),
+            FreeEngine::Google | FreeEngine::Auto => {
+                if !explicit && is_endpoint_cooled_down("google_direct") {
+                    google_relay(text, tl).await
+                } else {
+                    match google_direct(text, tl).await {
+                        Ok(ok) => Ok(ok),
+                        Err(_) => google_relay(text, tl).await,
+                    }
+                }
+            }
+            FreeEngine::Yandex => yandex_single(text, tl).await,
+            FreeEngine::Deepl => deepl_single(text, tl).await,
+        };
+        match res {
+            Ok((t, det)) if !t.trim().is_empty() => return Ok((t.trim().to_string(), det)),
+            Ok(_) => last_err = Some(anyhow!("翻译返回为空")),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("翻译失败，请检查网络或代理设置")))
 }
 
 #[cfg(test)]
@@ -252,14 +846,13 @@ mod tests {
         assert_eq!(got, vec!["第一句 而且换行了", "第二句", "第三句"]);
         assert!(parse_anchored("[0] only one", 2).is_none());
     }
-    #[tokio::test]
-    #[ignore]
-    async fn live() {
-        let lines = vec!["Recursive self-improvement has started".to_string(), "Powering AI-Driven Drug Discovery".to_string()];
-        let t = translate_lines(&lines, "zh-CN").await.unwrap();
-        println!("{t:?}");
-        assert_eq!(t.len(), 2);
-        let r = translate_group(&lines, "zh-CN", true).await.unwrap();
-        println!("relay {r:?}");
+    #[test]
+    fn engine_parsing_supports_all_free_engines() {
+        assert_eq!(FreeEngine::parse("microsoft"), FreeEngine::Microsoft);
+        assert_eq!(FreeEngine::parse("google2"), FreeEngine::Google2);
+        assert_eq!(FreeEngine::parse("google"), FreeEngine::Google);
+        assert_eq!(FreeEngine::parse("yandex"), FreeEngine::Yandex);
+        assert_eq!(FreeEngine::parse("deepl"), FreeEngine::Deepl);
+        assert_eq!(FreeEngine::parse("auto"), FreeEngine::Auto);
     }
 }

@@ -369,26 +369,76 @@ export function SettingsReadingSection() {
           </View>
         </View>
 
+        <View class="flex-row flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
+          <Text class="text-[12.5px] text-muted-foreground">文章与漫步双语顺序</Text>
+          <View class="flex-row items-center gap-1 rounded-lg bg-muted p-0.5">
+            <Each
+              of={[
+                { id: "orig-first" as const, label: "原文在上" },
+                { id: "zh-first" as const, label: "中文在上" },
+              ]}
+            >
+              {(opt) => {
+                const active = () => (s().bilingualOrder ?? "orig-first") === opt().id;
+                return (
+                  <View
+                    testID={`bilingual-order-${opt().id}`}
+                    onPress={() => void updateSipTypography({ bilingualOrder: opt().id })}
+                    role="button"
+                    style={{ cursor: "pointer" }}
+                    class={
+                      active()
+                        ? "rounded-md bg-card border border-border px-2.5 py-1"
+                        : "rounded-md border border-transparent px-2.5 py-1 hover:opacity-85 active:opacity-75"
+                    }
+                  >
+                    <Text
+                      class={
+                        active()
+                          ? "text-[11.5px] font-medium text-foreground"
+                          : "text-[11.5px] text-muted-foreground"
+                      }
+                    >
+                      {opt().label}
+                    </Text>
+                  </View>
+                );
+              }}
+            </Each>
+          </View>
+        </View>
+
         <View class="pt-3 border-t border-border gap-2">
           <Text class="text-[13px] font-semibold text-foreground">视频字幕颜色与样式</Text>
           <SubtitleStyleEditor />
         </View>
 
         <View class="flex-row flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
-          <Text class="text-[12.5px] text-muted-foreground">划词翻译引擎</Text>
-          <View class="flex-row gap-1.5">
-            <SipButton
-              label="Google 翻译"
-              size="xs"
-              variant={() => (bookAppearance().translateEngine === "google" ? "primary" : "secondary")}
-              onPress={() => void updateBookAppearance({ translateEngine: "google" })}
-            />
-            <SipButton
-              label="AI 语境翻译"
-              size="xs"
-              variant={() => (bookAppearance().translateEngine === "ai" ? "primary" : "secondary")}
-              onPress={() => void updateBookAppearance({ translateEngine: "ai" })}
-            />
+          <Text class="text-[12.5px] text-muted-foreground">划词 / 免费翻译引擎</Text>
+          <View class="flex-row flex-wrap gap-1.5">
+            {(
+              [
+                ["auto", "智能切换"],
+                ["microsoft", "微软翻译"],
+                ["google", "Google 翻译"],
+                ["google2", "Google2"],
+                ["yandex", "Yandex"],
+                ["deepl", "DeepL 免费"],
+                ["ai", "AI 语境翻译"],
+              ] as const
+            ).map(([id, lbl]) => (
+              <SipButton
+                label={lbl}
+                size="xs"
+                variant={() => (bookAppearance().translateEngine === id ? "primary" : "secondary")}
+                onPress={() => {
+                  void updateBookAppearance({ translateEngine: id });
+                  if (id !== "ai") {
+                    void sipApi.saveSettings({ subcast: { freeTranslateEngine: id } }).catch(() => {});
+                  }
+                }}
+              />
+            ))}
           </View>
         </View>
 

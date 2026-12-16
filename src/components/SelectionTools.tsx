@@ -59,7 +59,7 @@ export function SelectionSettings(props:{embedded?:boolean}={}){
 type Panel="more"|"color"|"note"|null;
 type Actions={passage:()=>Passage;close:()=>void;ask?:()=>void;read?:()=>void;afterNote?:()=>void};
 const current=signal<Passage|null>(null);
-const translation=signal(""),pending=signal(false),engine=signal<"google"|"ai">("google"),target=signal("zh-CN");
+const translation=signal(""),pending=signal(false),engine=signal<"auto"|"microsoft"|"google"|"google2"|"yandex"|"deepl"|"ai">("auto"),target=signal("zh-CN");
 let version=0;
 export const translatingSelection=()=>!!current();
 export function closeTranslation(){
@@ -108,7 +108,7 @@ export function selectionAction(id:Tool,a:Actions){
     a.close();openWordCard({...wordSource(p),choices:q.quoteOrig},sentence?"":term);return;
   }
   if(id==="translate"){
-    a.close();engine.set(p.engine??"google");target.set(p.target||"zh-CN");
+    a.close();engine.set(p.engine??"auto");target.set(p.target||"zh-CN");
     current.set(p);void translate(p,true);return;
   }
   if(id==="poster"){
@@ -271,7 +271,7 @@ export function SelectionTranslation(){
           <>
             <HeaderSegment
               prefix="translation-engine"
-              options={[{id:"google",label:"Google"},{id:"ai",label:"AI"}]}
+              options={[{id:"auto",label:"智能"},{id:"microsoft",label:"微软"},{id:"google",label:"Google"},{id:"google2",label:"G2"},{id:"ai",label:"AI"}]}
               value={engine}
               onSelect={v=>{resetCopied();engine.set(v);void translate(snapshot());}}
             />

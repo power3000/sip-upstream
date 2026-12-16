@@ -241,7 +241,7 @@ test("书房聚合为三项，支持收藏/知识本内部分页切换，设置�
   await app.press("id:toggle-show-vocab");
   await app.wait(80);
   await app.press("id:toggle-show-stats");
-  await app.wait(250);
+  await app.waitUntil(() => !app.shows("id:sidebar-knowledge-btn"), { timeout: 3000 });
   expect(app.shows("id:sidebar-knowledge-btn")).toBe(false);
 
   await app.press("id:toggle-show-highlights");

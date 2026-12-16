@@ -284,9 +284,13 @@ test("Sip (细品) E2E 3: Ebook Bookshelf (6 Starter Books), BookReader HUD/Insp
   await app.waitFor("text:道德经");
 
   // Verify Finder drag-and-drop import handler accepts an EPUB URI cleanly (deduplicated by SHA256)
-  await app.dropFiles("id:bookshelf-view", [
-    new URL("./ext/sip-native/assets/starter-books/7337.epub", import.meta.url).href.replace(/^asset:\//, "file:///"),
-  ]);
+  const rawEpubUrl = new URL("./ext/sip-native/assets/starter-books/7337.epub", import.meta.url).href;
+  const epubUrl = rawEpubUrl.startsWith("asset://")
+    ? rawEpubUrl.replace(/^asset:\/+/, "file:///")
+    : rawEpubUrl.startsWith("file://")
+      ? rawEpubUrl
+      : `file:///${rawEpubUrl.replace(/^\/+/, "")}`;
+  await app.dropFiles("id:bookshelf-view", [epubUrl]);
   await app.waitFor("text:道德经");
 
   // 2. Open《道德经》into BookReaderWorkspace and inspect HUD, Aa 12-theme popover & 4-tab Inspector
@@ -394,7 +398,16 @@ test("本机字体与中英分设：resolveFontFamily 透传且中英字体/偏�
     timeout: 10000,
   });
   await app.type("id:system-font-search", "Songti");
-  await app.waitFor("id:font-row-Songti SC");
+  await app.waitUntil(
+    () => app.shows("id:font-row-Songti SC") || app.shows("text:没有匹配的字体"),
+    { timeout: 5000 },
+  );
+  if (!app.shows("id:font-row-Songti SC")) {
+    await app.press("text:全部字体");
+    await app.clear("id:system-font-search");
+    await app.type("id:system-font-search", "Arial");
+    await app.waitFor("id:font-row-Arial");
+  }
   await app.press("id:system-font-done");
   await app.waitUntil(() => !app.shows("id:system-font-modal"));
 

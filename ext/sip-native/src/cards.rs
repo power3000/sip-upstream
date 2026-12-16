@@ -1919,6 +1919,16 @@ pub fn open_system_path(path: &str) -> Result<Value> {
             std::process::Command::new("open").arg(&target).spawn()?;
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if reveal_file {
+            std::process::Command::new("explorer")
+                .arg(format!("/select,{}", target.display()))
+                .spawn()?;
+        } else {
+            std::process::Command::new("explorer").arg(&target).spawn()?;
+        }
+    }
     Ok(json!({ "ok": true }))
 }
 

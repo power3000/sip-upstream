@@ -299,7 +299,7 @@ async fn google_translate_direct_once(
     let resp = state
         .http()
         .get(&url)
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(4))
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -355,30 +355,46 @@ async fn google_translate_direct_once(
     Ok((clean, detected, senses, phonetic))
 }
 
-async fn google_translate_raw(
+fn free_engine_label(engine: &str) -> &'static str {
+    match engine.trim().to_ascii_lowercase().as_str() {
+        "microsoft" | "bing" | "edge" => "微软翻译",
+        "google" => "Google 翻译",
+        "google2" => "Google2 翻译",
+        "yandex" | "yandexfree" => "Yandex 翻译",
+        "deepl" | "deeplfree" => "DeepL 免费",
+        _ => "智能免费翻译",
+    }
+}
+
+async fn free_translate_raw(
     state: &SipState,
     text: &str,
     target: &str,
+    engine: &str,
+    is_term: bool,
 ) -> Result<(String, String, Vec<Value>, String)> {
-    // Tier 1: Direct rich dictionary query via dynamic proxy-aware client (with 1 stale-socket refresh retry)
-    match google_translate_direct_once(state, text, target).await {
-        Ok(ok) => return Ok(ok),
-        Err(_) => {
-            crate::http_client::invalidate();
-            if let Ok(ok) = google_translate_direct_once(state, text, target).await {
-                return Ok(ok);
+    let parsed_engine = subcast_core::translate::FreeEngine::parse(engine);
+    let want_google_rich =
+        is_term && (parsed_engine == subcast_core::translate::FreeEngine::Google
+            || (parsed_engine == subcast_core::translate::FreeEngine::Auto
+                && !subcast_core::translate::is_endpoint_cooled_down("google_direct")));
+
+    if want_google_rich {
+        match google_translate_direct_once(state, text, target).await {
+            Ok(ok) => return Ok(ok),
+            Err(_) => {
+                subcast_core::translate::mark_endpoint_failed("google_direct");
             }
         }
     }
 
-    // Tier 2: SubCast dual-track translator (POST direct + https://elon.qiaomu.ai/api/tr relay + broken-proxy bypass)
-    let lines = vec![text.to_string()];
-    if let Ok(list) = subcast_core::translate::translate_lines(&lines, target).await {
-        if let Some(first) = list.into_iter().next() {
-            let clean = first.trim().to_string();
-            if !clean.is_empty() {
-                return Ok((clean, String::new(), Vec::new(), String::new()));
-            }
+    // Fast multi-engine translation (Microsoft Edge / Google2 / Google / Relay / Yandex / DeepL Free)
+    if let Ok((translated, detected)) =
+        subcast_core::translate::translate_single_with_engine(text, target, parsed_engine).await
+    {
+        let clean = translated.trim().to_string();
+        if !clean.is_empty() {
+            return Ok((clean, detected, Vec::new(), String::new()));
         }
     }
 
@@ -395,7 +411,7 @@ async fn google_translate_raw(
         }
     }
 
-    Err(anyhow!("Google 翻译暂不可达，请检查网络或代理设置"))
+    Err(anyhow!("{}暂不可达，请检查网络或代理设置", free_engine_label(engine)))
 }
 
 pub async fn lookup_or_translate(state: &SipState, payload: &Value) -> Result<Value> {
@@ -416,7 +432,7 @@ pub async fn lookup_or_translate(state: &SipState, payload: &Value) -> Result<Va
         .get("engine")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or("google");
+        .unwrap_or("auto");
 
     let is_term = payload.get("translateOnly").and_then(Value::as_bool) != Some(true) && is_lookup_term(text);
     let mut actual_target = requested_target.to_string();
@@ -503,27 +519,30 @@ pub async fn lookup_or_translate(state: &SipState, payload: &Value) -> Result<Va
         }
     }
 
-    // Default / fallback: Free Google Translate
+    // Default / fallback: Fast Free Machine Translation (Microsoft / Google2 / Google / Yandex / DeepL)
     let (mut translated, detected, mut senses, mut phonetic) =
-        google_translate_raw(state, text, &actual_target).await?;
+        free_translate_raw(state, text, &actual_target, engine, is_term).await?;
 
     // If source language equals target language, automatically swap to fallback language
     let det_base = detected.to_ascii_lowercase();
     let tgt_base = actual_target.to_ascii_lowercase();
     if !det_base.is_empty() && (det_base == tgt_base || (det_base.starts_with("zh") && tgt_base.starts_with("zh"))) {
         actual_target = fallback_target(&actual_target).to_string();
-        if let Ok((t2, _, s2, p2)) = google_translate_raw(state, text, &actual_target).await {
+        if let Ok((t2, _, s2, p2)) = free_translate_raw(state, text, &actual_target, engine, is_term).await {
             translated = t2;
             senses = s2;
             phonetic = p2;
         }
     }
 
+    let engine_id = if engine == "ai" { "auto" } else { engine };
+    let engine_label = free_engine_label(engine_id);
+
     if is_term {
         Ok(json!({
             "mode": "lookup",
-            "engine": "google",
-            "engineLabel": "Google 翻译",
+            "engine": engine_id,
+            "engineLabel": engine_label,
             "target": actual_target,
             "detected": detected,
             "term": text,
@@ -539,8 +558,8 @@ pub async fn lookup_or_translate(state: &SipState, payload: &Value) -> Result<Va
     } else {
         Ok(json!({
             "mode": "translate",
-            "engine": "google",
-            "engineLabel": "Google 翻译",
+            "engine": engine_id,
+            "engineLabel": engine_label,
             "target": actual_target,
             "detected": detected,
             "original": text,

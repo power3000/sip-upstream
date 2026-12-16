@@ -950,7 +950,7 @@ export const sipApi = {
     sentence?: string;
     bookTitle?: string;
     target?: string;
-    engine?: "google" | "ai";
+    engine?: "auto" | "microsoft" | "google" | "google2" | "yandex" | "deepl" | "ai";
   }) => rpc<BookLookupResponse>("/books/lookup", payload),
 
   exportBookReadingNote: (id: string) =>
