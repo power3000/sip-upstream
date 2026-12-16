@@ -516,28 +516,13 @@ export async function resetTypographyScope(scope: "article" | "read" | "chat" | 
   notify("已恢复默认排版");
 }
 
-/** Returns true when at least one cloud LLM API key, a configured/selected keyless provider (e.g. Magpie/Ollama), or a ready local CLI Agent is configured. */
+/** Returns true when at least one AI provider (with key or keyless like Magpie/Ollama) OR a ready local CLI Agent is available. */
 export const hasAiReady = computed<boolean>(() => {
   const u = unifiedSettings();
-  const hasCloudKey = Boolean(u?.providers?.some((p) => p.hasKey));
+  const hasProviderReady = Boolean(u?.providers?.some((p) => p.hasKey || !p.needsKey));
   const hasReadyAgent = localAgents().some((a) => a.login === "ready");
-  const curPid = activeChatProviderId();
-  const pickedReady =
-    curPid.startsWith("cli-") || isProviderReadyInSettings(u, curPid);
-  const sub = u?.subcast as Record<string, unknown> | undefined;
-  const defPid = typeof sub?.defaultProvider === "string" ? sub.defaultProvider.trim() : "";
-  const chatPid = typeof sub?.chatProvider === "string" ? sub.chatProvider.trim() : "";
-  const configuredReady =
-    isProviderReadyInSettings(u, defPid) || isProviderReadyInSettings(u, chatPid);
-  const hasConfiguredKeyless = Boolean(
-    u?.providers?.some(
-      (p) =>
-        !p.needsKey &&
-        (p.id === "magpie" || p.id === "lmstudio") &&
-        (p.model.trim().length > 0 || p.models.length > 0),
-    ),
-  );
-  return hasCloudKey || hasReadyAgent || pickedReady || configuredReady || hasConfiguredKeyless;
+  const pickedAgent = activeChatProviderId().startsWith("cli-");
+  return hasProviderReady || hasReadyAgent || pickedAgent;
 });
 
 // ── Stream List State ─────────────────────────────────────────────────────────
